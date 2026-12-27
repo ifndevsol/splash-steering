@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 // Streamed experts (model::ExpertStore): every step must give the resident experts' bits.
 #include "MoeStep.hpp"
 #include "MoeFixture.hpp"
@@ -8,6 +9,7 @@
 #include "TestStderr.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "model/ExpertPrediction.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
@@ -94,6 +96,30 @@ using splash::test::MethodReplacement;
 using splash::test::require;
 using namespace gguf_reference;
 using namespace moe_fixture;
+
+// Compare with the pre-optimization ordering, including ties and fully resident steps.
+void checkDecodePrediction() {
+  using splash::model::kNoSlot;
+  std::mt19937 rng(739);
+  for (uint32_t count : {16u, 256u, 512u}) {
+    std::vector<uint32_t> slots(count), order;
+    std::vector<float> sums(count);
+    for (unsigned trial = 0; trial < 128; ++trial) {
+      order.clear();
+      for (uint32_t i = 0; i < count; ++i) {
+        slots[i] = trial == 1 || rng() % 3 ? i : kNoSlot;
+        sums[i] = static_cast<float>(rng() % 9);
+        if (trial && rng() % 2) order.push_back(i);
+      }
+      std::shuffle(order.begin(), order.end(), rng);
+      auto sorted = order;
+      std::ranges::stable_sort(sorted, std::ranges::greater{}, [&](uint32_t id) { return sums[id]; });
+      const auto first = std::ranges::find_if(sorted, [&](uint32_t id) { return slots[id] == kNoSlot; });
+      require(splash::model::bestMissingExpert(order, sums, slots) == (first == sorted.end() ? kNoSlot : *first),
+              "decode prediction differs from stable order");
+    }
+  }
+}
 
 // A small shape, then the routings of the 35B, Qwen3.8-Flash-Next and Flint.
 constexpr MoeShape kShapes[] = {{1024, 16, 4, 512},
@@ -2222,6 +2248,7 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
+      checkDecodePrediction();
       splitFloorFileCache(backend, directory.path());
       checkStoreAllocation(backend, directory.path());
       for (const MoeShape &shape : kShapes) {

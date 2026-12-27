@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
@@ -7,6 +8,7 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
+#include "model/SteeringSvec.hpp"
 #include "model/VisionLoader.hpp"
 #include "StderrLine.hpp"
 
@@ -20,6 +22,10 @@
 #include <vector>
 
 namespace splash::model {
+
+int32_t LoadedModel::findSteeringVector(std::string_view name) const noexcept {
+  return steeringBank ? steeringBank->find(name) : -1;
+}
 
 std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root, const ModelDescriptor &descriptor) {
   if (!descriptor.hasVision()) return nullptr;
@@ -150,6 +156,14 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   if (result.descriptor.lora)
     result.manifestFingerprintSha256 =
         weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
+  if (!options.steeringVecPaths.empty()) {
+    const auto geometry = targetGeometry(result);
+    auto bank = std::make_shared<SteeringBank>();
+    for (const std::string &path : options.steeringVecPaths) {
+      bank->load(backend, path, geometry.layers, geometry.hiddenSize);
+    }
+    result.steeringBank = std::move(bank);
+  }
   return result;
 }
 

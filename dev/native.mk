@@ -1,3 +1,4 @@
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 # The native tests, benchmarks and tools, built in $T. Each is named once in a list and once with its inputs; how it
 # compiles, and that a test runs, follows from the list.
 T := $(BUILD)/engine-tests
@@ -72,6 +73,7 @@ $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib chained-stres
 $(METAL_TEST_ENV) $T/gguf-moe-sigmoid $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/expert-store $(LIB)
+$(METAL_TEST_ENV) $T/steering-svec $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
 $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
@@ -129,7 +131,7 @@ endef
 METAL_TEST_INPUTS := $(sort $(filter $(BUILD)/%,$(subst $(newline), ,$(METAL_TEST_RUNS)))) \
 	$(HOST_STEP_LIB) $T/host-step.metallib
 # Benchmarks, tools and the tests of a real model, which no suite runs.
-TOOLS := model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
+TOOLS := steering-bench model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
 	gguf-projection-benchmark gguf-moe-benchmark vision-tower-benchmark dense-linear-benchmark \
 	message-gate-benchmark weight-digests write-test-clip
 
@@ -247,9 +249,12 @@ $T/gguf-moe-biased: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INT
 	-DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized -DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false \
 	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=8.0f -DGGUF_MOE_GATE_SOFTCAP=4 -DGGUF_MOE_UP_SOFTCAP=25
 $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
+$T/steering-svec: ENGINE_LINKFLAGS += -lz
+$T/steering-svec: dev/tests/engine/steering_svec_test.cpp $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
+$T/steering-bench: dev/benchmarks/steering_bench.mm $(LIB)
 $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
 	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)

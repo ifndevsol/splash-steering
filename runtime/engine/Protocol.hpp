@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 #include "engine/Types.hpp"
@@ -141,12 +142,15 @@ validateLimits(const ProtocolLimits &limits);
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
 //  122 callOpening: u32 tag, 4 u32 mark
+//  142 u32 steering vector name byte count, zero without steering
+//  146 f32 steeringProjScale
+//  150 f32 steeringAddScale
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the score tokens, the thinking end tokens, the
-// thinking start tokens and, with kSpanFramesFlag, a u32 frame count for each
+// thinking start tokens, steering name bytes and, with kSpanFramesFlag, a u32 frame count for each
 // image span, which holds one frame without it.
-inline constexpr uint64_t kRequestFixedBytes = 142;
+inline constexpr uint64_t kRequestFixedBytes = 154;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // An end holds at least one token. Only a model that opens its thinking itself has a start.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
@@ -189,6 +193,10 @@ struct RequestFrame {
   engine::CacheSalt cacheSalt;
   // Only where a budget caps the thinking; never on a score request.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Optional runtime activation steering vector name and scales.
+  std::string steeringVectorName;
+  float steeringProjScale = 0.0F;
+  float steeringAddScale = 0.0F;
 
   bool operator==(const RequestFrame &) const = default;
 };

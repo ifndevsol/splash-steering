@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 // The Qwen4 architecture's target: every block reads a mix of the residual streams and adds its output to each of
@@ -88,6 +89,7 @@ private:
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
+  void addSteering(PrefillStep &step, uint32_t index, bool isAttn) const;
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const;
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 

@@ -1,4 +1,5 @@
 #!/bin/sh
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 # decode-profile sends its chat and counting requests in the model's own
 # tokens: built in for the Qwen families and Flint, by --chat-tokens for
 # another family's model, whose vocabulary lacks Qwen's tokens. Without
@@ -32,6 +33,14 @@ refuses() {
     fi
 }
 refuses '--answer-tokens requires integers from 2 to 4294967295' --answer-tokens 1
+refuses '--cycle-log needs a path' --cycle-log ''
+refuses '--host-log needs a path' --host-log ''
+refuses '--host-log requires a separate path' --host-log stats.csv --cycle-log stats.csv
+for value in 0 -1 bad 17.5G 18446744073709551615G; do
+    refuses '--max-memory takes a positive integer byte count with optional K, M or G' --max-memory "$value"
+done
+refuses '--max-context requires integers from 1 to 4294967295' --max-context 0
+refuses 'prompt and answer budgets exceed --max-context' --prompt-tokens 512 --answer-tokens 100 --max-context 600
 refuses "the built-in prompts are the Qwen families' and Flint's tokens, not thinkingmachines/Inkling-2-Mini's: \
 --chat-tokens FILE gives its own, as \`python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE\` renders them"
 refuses "the built-in prompts are the Qwen families' and Flint's tokens, not thinkingmachines/Inkling-2-Mini's: \

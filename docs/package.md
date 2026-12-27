@@ -1,3 +1,4 @@
+<!-- Modified by the Splash Steering fork (ifndevsol). See NOTICE. -->
 # Package
 
 Release archives contain no Hugging Face credentials.
@@ -124,6 +125,8 @@ window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. The app keeps the launch options in
 `LaunchOption.all`. It sets the model and offline mode itself. The command
 line also offers `--revision`, `--draft-revision` and `--reasoning-effort`.
+The fork's repeatable `--steering-vec`, `--steering-default` and
+`--steering-alias` lists are CLI-only. See the [steering guide](steering.md).
 
 ### Memory and launch options
 

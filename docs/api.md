@@ -1,3 +1,4 @@
+<!-- Modified by the Splash Steering fork (ifndevsol). See NOTICE. -->
 # API
 
 Splash serves OpenAI's Chat Completions, Completions and Responses APIs and
@@ -25,6 +26,7 @@ Messages requires it.
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
+| `GET`, `POST /v1/steering` | Fork only: [read or replace the live default](#qwen4-steering-fork-only) over loopback TCP. [OpenAPI](steering.openapi.json) |
 | `POST /v1/memory/release` | Gives the weights and the steps' scratch back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and the scratch and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
 | `POST /v1/gpu-share` | Sets the share of the time the engine keeps the GPU at work, as `--gpu-share` does at the start, from the engine's next command on, and for every engine a restart starts after it ([GPU share](internals.md#gpu-share)). The body is `{"percent": P}`, a whole percent from 50 to 100; `200` with `{"gpu_share": …}`, the status's section; `202` with `{"gpu_share": {"percent": P}}` when the engine, in a long command, has the share but has not answered within 5 s: it takes it once that command ends, and a restart starts with it; `400` for another body, a percent below 50 too, `401` without the API key the server takes, `415` for a body not sent as JSON, `503 engine_busy` when the share could not reach the engine within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `503 runtime_unavailable` when the engine fails as it is asked, before a restart begins |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
@@ -960,6 +962,53 @@ characters, which takes pretty printing 15 levels deep at four spaces;
 whitespace inside strings is content and unbounded. A required or named tool
 call starts the same way.
 
+## Qwen4 steering (fork only)
+
+[Examples and errors](steering.md) · [Инструкция](steering.ru.md) ·
+[OpenAPI 3.1](steering.openapi.json) · [SVEC0001 layout and integrity checks](svec.md)
+
+Only Qwen4-35B-A3B applies these operations. The models table lists
+ordinary inference options, not other steering targets.
+
+Pair the Python server with the native binary from this checkout. Its internal
+request layout is **not** compatible with the stock 1.9.2 binary. Load up to
+eight rank-one SVEC0001 files via repeated `--steering-vec PATH`. Loading
+and selection are independent. Repeat `--steering-default NAME:PROJ:ADD`
+to select startup defaults in order. The local launcher loads enabled files
+and selects their defaults without creating any model aliases. The legacy
+`--steering-alias` remains available only when explicitly requested.
+
+Each generation snapshots the current default when preparing its job.
+If the model has an explicit steering alias, that preset takes precedence.
+An explicit `"steering":{}` bypasses it for this request. A single object
+or a nonempty array replaces the whole preset, for example
+`"steering":[{"vector":"ru","add_scale":0.0727},{"vector":"style","add_scale":0.1}]`.
+Projection expects unit directions; addition uses the original scale.
+
+On a loopback-only TCP server, `GET /v1/steering` returns `loaded` (names),
+`active` (ordered operations) and a numeric `revision`. To replace the live
+selection, `POST /v1/steering` with JSON `{"revision":N,"active":[...]}`
+using the revision just read. An empty list turns steering off. Use distinct
+loaded names and at least one nonzero scale per operation. A stale revision
+returns 409; refresh rather than overwriting another client's choice. Both
+methods require exactly one `X-Splash-Control: 1`, no Origin header and the
+usual API authentication if configured. The peer must also be on loopback.
+Do not proxy these routes to external clients.
+These changes affect future jobs until restart. A new vector file or layer
+mask requires a reload. Already generated conversation text stays intact.
+
+Each operation uses its own layer mask. At shared layers each operation reads
+the previous result, including activation rounding. Projection generally does
+not commute with addition. Zero operations are omitted from the cache key.
+The native log counts resolved operations before cache lookup, not GPU calls.
+
+For [Cudecnik's Qwen4-35B-A3B vectors](https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix/tree/671ab98d43978f1dc621cb91310d75de6c75a3d2)
+(CC BY 4.0), verify the original GGUF against the author's SHA256SUMS before
+conversion. Use `.venv/bin/python -B dev/tools/gguf_to_svec.py INPUT.gguf OUTPUT.svec --name ru --mask ffn`
+for the Russian language vector. This rounds F32 to BF16 and preserves the
+layer numbers. No model weights are changed. Compare reasoning language
+separately from visible answer quality; the calibration is not a guarantee.
+
 ## Images and PDFs
 
 Images arrive inline as base64 `data:` URLs: Chat `image_url` parts, Responses
@@ -1196,8 +1245,11 @@ answer without inference. Other domains use deterministic, distinct single-token
 slots selected from the tokenizer. All questions are validated before any inference.
 A request holds at most 64 questions and 1M total prepared prompt tokens;
 larger batches are rejected before any inference.
-Questions run sequentially within a request under one shared deadline, allowing
-prefix reuse without filling the admission queue; independent HTTP requests still
+Questions run sequentially within a request under one shared deadline.
+Both scoring endpoints prefill each prompt from the start. Restoring an
+intermediate prefix can change logits enough to flip an answer. This costs
+more on repeated inputs. The cache salt still partitions KV blocks, and
+generation requests retain normal prefix reuse. Independent HTTP requests
 share the scheduler. Disconnects and timeouts cancel the current question.
 
 Preparation renders each prompt once, then enforces the context limit and the

@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
@@ -146,6 +147,37 @@ struct ThinkingBudget final {
   bool operator==(const ThinkingBudget &) const = default;
 };
 
+// Per-request runtime activation steering parameters referencing a vector loaded
+// into LoadedModel::steeringBank.
+struct SteeringOp final {
+  int32_t vectorId = -1;
+  float projScale = 0.0F;
+  float addScale = 0.0F;
+
+  [[nodiscard]] bool active() const noexcept {
+    return vectorId >= 0 && (projScale != 0.0F || addScale != 0.0F);
+  }
+  bool operator==(const SteeringOp &) const = default;
+};
+
+class SteeringSpec final {
+ public:
+  SteeringSpec() = default;
+  SteeringSpec(int32_t id, float proj, float add) { append({id, proj, add}); }
+  void append(SteeringOp op) {
+    if (!op.active()) return;
+    if (count_ == ops_.size()) throw std::invalid_argument("too many steering operations");
+    ops_[count_++] = op;
+  }
+  [[nodiscard]] bool active() const noexcept { return count_ != 0; }
+  [[nodiscard]] std::span<const SteeringOp> operations() const noexcept { return {ops_.data(), count_}; }
+  bool operator==(const SteeringSpec &) const = default;
+
+ private:
+  std::array<SteeringOp, 8> ops_{};
+  uint32_t count_ = 0;
+};
+
 // A view of what a model needs to activate a sequence; priority and deadline stay with the engine.
 struct ModelRequest final {
   uint64_t id = 0;
@@ -162,6 +194,7 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens taken from a cached state. Every image whose pixels the request omits must end within them.
   uint32_t restoredTokens = 0;
+  SteeringSpec steering{};
 };
 
 // An image, or a video's group of two frames, as the run of placeholder tokens it fills, one per merged patch group.

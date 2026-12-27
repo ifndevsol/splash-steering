@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "AllocationFailure.hpp"
 #include "LoopFixture.hpp"
 #include "ProtocolPeer.hpp"
@@ -250,6 +251,42 @@ void testGenerationPromptBoundsTheReplayState() {
 
 // A request's cache salt reaches the engine: the same prompt starts cold under another salt and resumes under its own.
 // A Done event reports the tokens read from blocks another request computed.
+void testOrderedSteeringWire() {
+  engine::NativeLoopConfig config;
+  config.engine.maxContext = 1024;
+  config.findSteeringVector = [](std::string_view name) {
+    return name.empty() || name.front() < 'a' || name.front() > 'h' ? -1 : name.front() - 'a';
+  };
+  config.steeringKey = [](uint32_t id, float, float) { return std::array<uint64_t, 2>{id + 1u, 42}; };
+  LoopFixture fixture(config);
+  fixture.clockStep = 0.25;
+  fixture.loop.announceReady(protocol::peer::kTestReady);
+  const auto send = [&](uint64_t id, std::string name) {
+    auto frame = request(id);
+    frame.steeringVectorName = name;
+    require(fixture.loop.receive(protocol::peer::serialize(frame)), "steering frame failed");
+    runUntilIdle(fixture.loop);
+  };
+  const std::string prefix = "\0361", a = "\036a\037000000003e000000", b = "\036b\0373f80000000000000";
+  send(1, prefix + a + b);
+  send(2, prefix + b + a);
+  send(3, prefix + a + b);
+  send(4, prefix + a + a);
+  send(5, prefix + a + "\036b\0377fc0000000000000");
+  std::string full = prefix;
+  for (char c = 'a'; c <= 'h'; ++c) full += "\036" + std::string(63, c) + "\037000000003e000000";
+  send(6, full);
+  std::unordered_map<uint64_t, uint32_t> hits;
+  unsigned errors = 0;
+  for (const auto &event : fixture.events()) {
+    if (const auto *start = std::get_if<protocol::StartEvent>(&event))
+      hits[start->requestId] = start->matchedPromptTokens;
+    errors += std::holds_alternative<protocol::ErrorEvent>(event);
+  }
+  require(errors == 2 && hits.size() == 4 && hits.at(1) == 0 && hits.at(2) == 0 &&
+          hits.at(3) > 0 && hits.at(6) == 0, "stack validation or ordered cache separation failed");
+}
+
 void testCacheSaltAndDeduplicationCrossTheWire() {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
@@ -1462,6 +1499,7 @@ std::span<const test::TestCase> wireTests() {
       {"testWireLifecycleAndCacheHit", testWireLifecycleAndCacheHit},
       {"testSnapshotReportsLiveRequests", testSnapshotReportsLiveRequests},
       {"testGenerationPromptBoundsTheReplayState", testGenerationPromptBoundsTheReplayState},
+      {"testOrderedSteeringWire", testOrderedSteeringWire},
       {"testCacheSaltAndDeduplicationCrossTheWire", testCacheSaltAndDeduplicationCrossTheWire},
       {"testRequestFlagsReachTheModel", testRequestFlagsReachTheModel},
       {"testTheHeadAndTheCallOpeningReachTheEngine", testTheHeadAndTheCallOpeningReachTheEngine},

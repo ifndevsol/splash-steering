@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 """Check that no kernel reads, without device coherence, memory that another
 threadgroup of its dispatch writes.
 
@@ -54,6 +55,12 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "hyper_connection_combine hyper_connection_combine_f32 loop_adapter_* ngram_embedding_conv*",
         "streams",
         "each thread rewrites its own elements",
+    ),
+    (
+        "steer_bf16_rows steer_f32_rows steer_bf16_lane_rows steer_f32_lane_rows "
+        "steer_bf16_sequence steer_f32_sequence",
+        "activations",
+        "one threadgroup owns a row or a row-stream pair; each thread rewrites only its own columns",
     ),
     ("hyper_connection_low", "low", "each thread rewrites its own element"),
     (

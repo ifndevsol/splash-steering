@@ -1,3 +1,4 @@
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 """What the server tests share: fakes of the native engine, its process, the
 tokenizer and the grammar compiler; the harness that serves a frontend over
 them; request bodies and response readers for each API; and the PDFs and
@@ -1065,6 +1066,9 @@ def main_args(**overrides):
             "allow_idle_sleep": False,
             "no_webui": False,
             "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,
+            "steering_vec": [],
+            "steering_alias": [],
+            "steering_default": [],
             "port": 0,
             "binary": "splash",
             "ple_memory": None,

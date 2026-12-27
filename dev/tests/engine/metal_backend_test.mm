@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "../../../runtime/ReadsInFlight.hpp"
 #include "../../../runtime/Supervision.hpp"
 #include "../../../runtime/metal/BackendInstrumentation.hpp"
@@ -2142,12 +2143,25 @@ HostStepResumes hostSteps(const std::string &metallibPath) {
                              },
                              awake ? HostStepGpu::Awake : HostStepGpu::Idle});
         const Command command{dispatches, steps};
+        BackendInstrumentation::traceHostSteps(backend, true);
         const auto started = std::chrono::steady_clock::now();
         (void)backend.submitCommandAsync(command).wait();
         const double microseconds =
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
         std::cout << "  " << kSteps << " host steps of a " << kind << " command: " << microseconds / kSteps
                   << " us each\n";
+        const auto trace = BackendInstrumentation::takeHostSteps(backend);
+        BackendInstrumentation::traceHostSteps(backend, false);
+        require(trace.size() == kSteps && BackendInstrumentation::takeHostSteps(backend).empty(),
+                "the trace did not consume each host step exactly once");
+        for (size_t i = 0; i < trace.size(); ++i) {
+            const auto &s = trace[i];
+            require(s.step == i + 1 && s.sequence == trace.front().sequence && s.beforeStart > 0 &&
+                        s.beforeEnd >= s.beforeStart && s.afterEnd >= s.afterStart && s.pickup > 0 &&
+                        s.done - s.pickup >= (i == 1 ? kSleepSeconds : 0.0) && !s.besideStart && !s.besideEnd &&
+                        (awake || (!s.spinStart && !s.spinEnd)), "invalid host step trace");
+            if (i) require(trace[i - 1].afterStart == s.beforeStart, "missing intermediate command buffer");
+        }
         bool ordered = seen.size() == kSteps;
         for (uint32_t step = 0; ordered && step < kSteps; ++step) ordered = seen[step] == step + 1;
         require(ordered && !onSubmitter && *value == kSteps + 1 + 1000,
@@ -3414,7 +3428,16 @@ void watchdogFollowsHostSteps(const std::string &metallibPath) {
         const std::vector<ComputeDispatch> dispatches(steps + 1, addition(buffer, count, one));
         std::vector<EventStep> events;
         for (uint32_t step = 1; step <= steps; ++step)
-            events.push_back({step, {}, 0, EventStep::Kind::Host, [each] { std::this_thread::sleep_for(each); }});
+            events.push_back({step, {}, 0, EventStep::Kind::Host, [each] {
+                // Timer coalescing can stretch a 50 ms sleep past the 100 ms watchdog.
+                // Model short work against a monotonic deadline; a stalled step may oversleep.
+                if (each >= std::chrono::duration<double>(kShortCommandTimeoutSeconds)) {
+                    std::this_thread::sleep_for(each);
+                    return;
+                }
+                const auto until = std::chrono::steady_clock::now() + each;
+                while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
+            }});
         std::atomic<bool> done{false};
         std::thread checks([&] {
             while (!done) {

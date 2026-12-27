@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "engine/RuntimeResources.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
@@ -974,7 +975,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .readers = readers,
                                .weights = config.weights,
                                .verifyRows = config.verifyRows,
-                               .lanes = config.lanes});
+                               .lanes = config.lanes,
+                               .steeringVecPaths = config.steeringVecPaths});
     requireLoadedModel(loaded);
     const std::chrono::duration<double> loading = AwakeClock::now() - started;
     logLine("Weights loaded in ", std::fixed, std::setprecision(2), loading.count(), " s.");

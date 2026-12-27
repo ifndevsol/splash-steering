@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 // Qwen4's kernels (hyper_connection, ngram_embedding, block_indexer and loop_adapter .metal) through their ops, against
 // fp64 CPU references: qwen4-kernels METALLIB [bitwise].
 #include "ChainRows.hpp"
@@ -7,6 +8,7 @@
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen4Exp.hpp"
 #include "../../../runtime/model/Qwen4Steps.hpp"
+#include "../../../runtime/model/QwenTarget.hpp"
 #include "../../../runtime/model/SparseRowStore.hpp"
 #include "../../../runtime/ops/BlockIndexer.hpp"
 #include "../../../runtime/ops/Embedding.hpp"
@@ -26,6 +28,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Steering.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -64,6 +67,19 @@ int failures = 0;
 void check(bool ok, const std::string &what) {
   std::cout << what << (ok ? " ok" : " FAIL") << '\n';
   if (!ok) ++failures;
+}
+
+void decodeSteeringTest() {
+  const std::array<splash::SteeringSpec, 3> specs{{{0, 1.0F, 0.0F}, {}, {2, 0.0F, -0.25F}}};
+  std::array<model::QwenTargetPrefillSequence, 3> lanes{};
+  for (uint32_t round = 0; round < specs.size(); ++round) {
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+      lanes[lane] = model::QwenTargetPrefillSequence::forDecode(lane, specs[(lane + round) % specs.size()],
+                                                               {}, {}, {}, {});
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+      check(lanes[lane].lane == lane && lanes[lane].request.steering == specs[(lane + round) % specs.size()],
+            "decode preserves per-lane steering across reuse");
+  }
 }
 
 uint16_t bf16(float v) {
@@ -2920,12 +2936,176 @@ void streamElementsTest(MetalBackend &backend, uint32_t hidden, uint32_t rows) {
 
 } // namespace
 
+void steeringExtentTest() {
+  // Check before allocating or walking a multi-gigabyte activation. Even
+  // no-op requests must reject geometry unsafe for the Metal column loop.
+  using Steering = ops::Steering;
+  CommandGraph graph;
+  auto rejected = [](auto call) {
+    try {
+      call();
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  const std::array<Steering::Direction, 2> none{};
+  check(rejected([&] { Steering::add(graph, {}, {}, 1, UINT32_MAX, 0, 0); }), "steering column wrap");
+  check(rejected([&] { Steering::addLane(graph, {}, {}, {}, 0, 1, UINT32_MAX, 0, 0); }),
+        "steering lane column wrap");
+  check(rejected([&] { Steering::addSequence(graph, {}, none, 1, UINT32_MAX, true); }),
+        "steering sequence fallback column wrap");
+  check(rejected([&] { Steering::add(graph, {}, {}, 1u << 31, 1u << 31, 0, 0, true); }),
+        "steering activation byte count overflow");
+  check(graph.empty(), "unsafe steering dimensions never dispatch");
+}
+
+void steeringCpuSequenceTest(MetalBackend &backend, uint32_t cap) {
+  // Dyadic values make the dot exact regardless of the SIMD reduction tree.
+  // A half-ULP update at 1 probes ties-to-even before the next projection.
+  constexpr uint32_t hidden = 2048, streams = 4;
+  const uint32_t rows = (cap + 2) * streams;
+  const auto layout = upload(backend, std::vector<ops::LaneRows>{{0, 1}, {1, cap}, {cap + 1, 1}});
+  std::vector<float> a(hidden), b(hidden);
+  a[0] = 1.f;
+  b[0] = b[257] = b[1025] = .5f;
+  b[2047] = -.5f;
+  const auto da = upload(backend, bf16s(a)), db = upload(backend, bf16s(b));
+  const std::array<ops::Steering::Direction, 3> opsInOrder{{
+      {da, 0.f, 1.f / 256}, {db, .5f, 0.f}, {da, .25f, -.125f}}};
+  for (bool fp32 : {false, true}) {
+    std::vector<float> expected(rows * hidden, 1.f);
+    for (uint32_t r = 0; r < rows; ++r) expected[r * hidden + 257] = float(r % 8) / 8;
+    auto actual = fp32 ? upload(backend, expected) : upload(backend, bf16s(expected));
+    for (uint32_t r = streams; r < rows - streams; ++r) {
+      float *row = expected.data() + r * hidden;
+      for (size_t i = 0; i < opsInOrder.size(); ++i) {
+        const auto &dir = i == 1 ? b : a;
+        const auto &op = opsInOrder[i];
+        double dot = 0;
+        for (size_t j = 0; j < hidden; ++j) dot += double(row[j]) * dir[j];
+        for (size_t j = 0; j < hidden; ++j) {
+          const float v = float(row[j] + (op.add - op.proj * dot) * dir[j]);
+          row[j] = fp32 ? v : f32(bf16(v));
+        }
+      }
+    }
+    CommandGraph graph;
+    ops::Steering::addSequence(graph, actual, opsInOrder, cap, hidden, fp32,
+                               ops::Steering::Lane{layout, 1, streams});
+    run(backend, graph);
+    const bool same = fp32 ? download<float>(actual, expected.size()) == expected
+                           : download<uint16_t>(actual, expected.size()) == bf16s(expected);
+    check(same, std::string("ordered steering vs CPU including lane guards: ") +
+                    (fp32 ? "fp32" : "bf16") + ", groups " + std::to_string(cap * streams));
+  }
+}
+
+void steeringSequenceTest(MetalBackend &backend, uint32_t rows, uint32_t hidden) {
+  constexpr uint32_t streams = 4;
+  std::mt19937 rng(173);
+  const auto x = randoms(rng, rows * hidden, 0.35f);
+  const auto rounded = bf16s(x);
+  const auto layout = upload(backend, std::vector<ops::LaneRows>{{0, 1}, {1, 2}, {3, 1}});
+  using Direction = ops::Steering::Direction;
+  std::vector<Direction> directions;
+  for (uint32_t i = 0; i < 9; ++i)
+    directions.push_back({upload(backend, bf16s(randoms(rng, hidden, 0.022f))),
+                          i == 0 ? 0.f : 0.75f, i == 1 ? 0.f : -0.125f});
+  for (bool fp32 : {false, true}) for (bool mixed : {false, true}) {
+    for (size_t count : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 2u}) {
+      // After swapping, the first pair ends with addition and the second with projection.
+      if (count == 2) std::swap(directions[0], directions[1]);
+      auto reference = fp32 ? upload(backend, x) : upload(backend, rounded);
+      auto actual = fp32 ? upload(backend, x) : upload(backend, rounded);
+      auto opsInOrder = std::span(directions).first(count);
+      CommandGraph sequential, fused;
+      auto record = [&](CommandGraph &graph, MetalBuffer data) {
+        for (const auto &op : opsInOrder) {
+          if (mixed)
+            ops::Steering::addLane(graph, data, op.buffer, layout, 1, 3, hidden, op.proj, op.add, streams, fp32);
+          else
+            ops::Steering::add(graph, data, op.buffer, rows, hidden, op.proj, op.add, fp32);
+        }
+      };
+      record(sequential, reference);
+      if (mixed)
+        ops::Steering::addSequence(fused, actual, opsInOrder, 3, hidden, fp32, ops::Steering::Lane{layout, 1, streams});
+      else
+        ops::Steering::addSequence(fused, actual, opsInOrder, rows, hidden, fp32);
+      const bool fuse = count >= 2 && count <= 8 && hidden <= 4096;
+      const std::string label = std::to_string(count) + " directions, hidden " + std::to_string(hidden) +
+                                (mixed ? " lane" : " batch") + (fp32 ? " fp32" : " bf16");
+      check(fused.dispatches().size() == (fuse ? 1 : count), label + " ordered steering dispatch count");
+      run(backend, sequential);
+      run(backend, fused);
+      check(std::memcmp(reference.contents(), actual.contents(), x.size() * (fp32 ? 4 : 2)) == 0,
+            label + " ordered steering matches sequential Metal bitwise");
+    }
+  }
+}
+
+void steeringNumerics(MetalBackend &backend, uint32_t rows) {
+  constexpr uint32_t hidden = 2048, streams = 4;
+  std::mt19937 rng(31);
+  const auto dir = bf16s(randoms(rng, hidden, 0.022f));
+  const auto x = randoms(rng, rows * hidden, 0.35f);
+  const auto rounded = bf16s(x);
+  const auto layout = upload(backend, std::vector<ops::LaneRows>{{0, 1}, {1, 2}, {3, 1}});
+  for (bool fp32 : {false, true}) for (bool mixed : {false, true}) for (float proj : {0.f, 1.f}) {
+    auto data = fp32 ? upload(backend, x) : upload(backend, rounded);
+    CommandGraph graph;
+    constexpr float add = 0.0727f;
+    ops::Steering::add(graph, data, upload(backend, dir), rows, hidden, 0, 0, fp32);
+    ops::Steering::addLane(graph, data, upload(backend, dir), layout, 1, 3, hidden, 0, 0, streams, fp32);
+    check(graph.empty(), "zero steering records no Metal command");
+    if (mixed)
+      ops::Steering::addLane(graph, data, upload(backend, dir), layout, 1, 3, hidden, proj, add, streams, fp32);
+    else
+      ops::Steering::add(graph, data, upload(backend, dir), rows, hidden, proj, add, fp32);
+    run(backend, graph);
+    auto input = [&](size_t i) { return fp32 ? x[i] : f32(rounded[i]); };
+    bool ok = true;
+    for (size_t r = 0; r < rows; ++r) {
+      double dot = 0;
+      for (size_t j = 0; j < hidden; ++j) dot += double(input(r * hidden + j)) * f32(dir[j]);
+      for (size_t j = 0; j < hidden; ++j) {
+        const size_t i = r * hidden + j;
+        const float got = fp32 ? static_cast<float *>(data.contents())[i] : f32(static_cast<uint16_t *>(data.contents())[i]);
+        if (mixed && (r < streams || r >= 3 * streams)) ok &= got == input(i);
+        else {
+          const double want = input(i) + (add - proj * dot) * f32(dir[j]);
+          ok &= fp32 ? std::abs(got - want) < 1e-6 : std::abs(got - want) <= 0.004 * std::abs(want) + 1e-6;
+        }
+      }
+    }
+    check(ok, std::string("steering ") + (fp32 ? "fp32" : "bf16") + (mixed ? " lanes" : " batch") +
+                  (proj ? " projection+add" : " add"));
+  }
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
-      if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
+      const bool steeringOnly = argc == 3 && std::string(argv[2]) == "steering";
+      if (argc != 2 && !bitwise && !steeringOnly)
+        throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|steering]");
+      decodeSteeringTest();
       MetalBackend backend(argv[1]);
+      steeringExtentTest();
+      steeringCpuSequenceTest(backend, 16);
+      steeringCpuSequenceTest(backend, 17);
+      steeringSequenceTest(backend, 16, 2048);
+      steeringSequenceTest(backend, 64, 2048);
+      steeringSequenceTest(backend, 65, 2048);
+      steeringSequenceTest(backend, 512, 2048);
+      steeringSequenceTest(backend, 65, 1027);
+      steeringSequenceTest(backend, 65, 2560);
+      steeringSequenceTest(backend, 16, 4096);
+      steeringSequenceTest(backend, 16, 4097);
+      steeringNumerics(backend, 16);
+      steeringNumerics(backend, 256);
       const bool exact = !splash::test::shaderValidation();
       if (bitwise) {
         if (!exact) throw std::runtime_error("bitwise runs without shader validation");
@@ -2938,7 +3118,7 @@ int main(int argc, const char *argv[]) {
         hyperLowTest(backend, true);
         hyperMixUpTest(backend, true);
         moeCombineVecTest(backend, true);
-      } else {
+      } else if (!steeringOnly) {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
         hyperTableTest(backend);

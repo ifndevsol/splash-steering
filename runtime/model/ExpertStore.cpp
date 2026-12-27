@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "model/ExpertStore.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
@@ -5,6 +6,7 @@
 
 #include "metal/abi/MoE.h"
 #include "model/ExpertChunkLayout.hpp"
+#include "model/ExpertPrediction.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/Model.hpp"
@@ -337,7 +339,7 @@ struct ExpertStore::Impl {
   }
   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use, bool decode);
-  std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed);
+  void predictAhead(uint32_t index, uint32_t rows, const RoutedRows &routed, LoadUse loadUse);
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
                  uint64_t pieceBytes = kAheadPieceBytes);
   void startAhead();
@@ -686,8 +688,8 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   threadgroups[2] = 3;
 }
 
-// By summed routing weight, largest first.
-std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, const RoutedRows &routed) {
+// By summed routing weight, largest first. The next block owns these slots.
+void ExpertStore::Impl::predictAhead(uint32_t index, uint32_t rows, const RoutedRows &routed, LoadUse loadUse) {
   const auto *selected = static_cast<const uint32_t *>(predictionRoutes.contents());
   const auto *weights = static_cast<const float *>(predictionWeights.contents());
   const uint32_t routes = shape.routesPerToken();
@@ -706,10 +708,22 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, con
       sum += weights[at];
     }
   }
-  std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
-                           [&](uint32_t expert) { return predictionSum[expert]; });
+  const auto &slots = blocks[index].slot;
+  uint32_t best = kNoSlot;
+  if (loadUse == LoadUse::Decode)
+    best = bestMissingExpert(predictionOrder, predictionSum, slots);
+  else
+    std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
+                             [&](uint32_t expert) { return predictionSum[expert]; });
+  // Reset every touched sum before discarding resident and unselected experts.
   for (const uint32_t expert : predictionOrder) predictionSum[expert] = -1;
-  return predictionOrder;
+  if (loadUse == LoadUse::Decode) {
+    predictionOrder.clear();
+    if (best != kNoSlot) predictionOrder.push_back(best);
+  } else {
+    std::erase_if(predictionOrder, [&](uint32_t expert) { return slots[expert] != kNoSlot; });
+  }
+  planAhead(index, predictionOrder, counters.uses[static_cast<size_t>(loadUse)]);
 }
 
 void ExpertStore::Impl::planAhead(uint32_t index, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
@@ -1104,16 +1118,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
       return;
     }
     // A long chunk's next block is read by readBlockAhead.
-    if (predicted) {
-      std::vector<uint32_t> experts;
-      for (const uint32_t expert : predictedExperts(rows, routed)) {
-        if (blocks[index + 1].slot[expert] != kNoSlot) continue;
-        experts.push_back(expert);
-        // Further guesses compete with demand reads on decode.
-        if (loadUse == LoadUse::Decode) break;
-      }
-      planAhead(index + 1, experts, use);
-    }
+    if (predicted) predictAhead(index + 1, rows, routed, loadUse);
   } catch (const std::exception &error) {
     abandon();
     failure = error.what();

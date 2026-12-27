@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
 #include "Supervision.hpp"
@@ -801,7 +802,9 @@ bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary bound
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
-  if (left.request.cacheSalt != right.request.cacheSalt)
+  // A restored prefix can shift the logits used for scoring.
+  if (!left.request.scoreTokens.empty() || !right.request.scoreTokens.empty() ||
+      left.request.cacheSalt != right.request.cacheSalt)
     return 0;
   const auto a = std::span<const uint32_t>(left.exactTokens).first(left.promptTokens);
   const auto b = std::span<const uint32_t>(right.exactTokens).first(right.promptTokens);

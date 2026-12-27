@@ -1,3 +1,4 @@
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 import json
 import unittest
 from unittest import mock
@@ -210,6 +211,7 @@ class SamplingTests(HarnessTestCase):
             "seed": 7,
             "priority": "background",
             "cache_salt": "salt",
+            "steering": {"vector": "refusal", "proj_scale": 0.5, "add_scale": -0.25},
         }
         self.assertEqual(set(fields), set(request_fields.CHAT_GENERATION_FIELDS))
         # A value of each field that Chat refuses.
@@ -225,6 +227,7 @@ class SamplingTests(HarnessTestCase):
                 "priority must be foreground, normal, or background",
             ),
             "cache_salt": ("", "cache_salt must be a non-empty string"),
+            "steering": ("bad", "steering must be an object"),
             "presence_penalty": (3, "presence_penalty must be a number in [-2, 2]"),
             "frequency_penalty": (-3, "frequency_penalty must be a number in [-2, 2]"),
             "repetition_penalty": (0, "repetition_penalty must be a positive number"),
@@ -237,6 +240,9 @@ class SamplingTests(HarnessTestCase):
                 status, _, payload = harness.request("POST", path, body(**fields))
                 self.assertEqual(status, 200, payload)
                 frame = runtime.requests[0].frame
+                self.assertEqual(frame.steering_vector_name, "refusal")
+                self.assertEqual(frame.steering_proj_scale, 0.5)
+                self.assertEqual(frame.steering_add_scale, -0.25)
                 self.assertEqual(
                     frame.sampling, native_wire.SamplingParameters(**sampling)
                 )

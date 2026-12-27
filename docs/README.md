@@ -1,4 +1,10 @@
+<!-- Modified by the Splash Steering fork (ifndevsol). See NOTICE. -->
 # Splash documentation
+
+For **Splash Steering** (experimental, target 1.0.0), use the fork's
+[build instructions](../README.md#build-the-fork), not the upstream download
+or Homebrew instructions. [User guide](steering.md) · [Инструкция](steering.ru.md) ·
+[Control API (OpenAPI 3.1)](steering.openapi.json) · [SVEC0001 and integrity checks](svec.md).
 
 These documents run from using Splash to working on it:
 

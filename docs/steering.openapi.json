@@ -1,0 +1,262 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Splash Steering local control",
+    "version": "1.0.0-rc.1",
+    "description": "Splash Steering release candidate. Only the live default changes. Files, names and layer masks are fixed at server startup. Examples are illustrative, not recommended scales."
+  },
+  "servers": [{"url": "http://127.0.0.1:8080", "description": "Example: --host 127.0.0.1 --port 8080"}],
+  "security": [{}, {"Bearer": []}, {"ApiKey": []}],
+  "paths": {
+    "/v1/steering": {
+      "description": "Loopback TCP listener and peer only. Never expose through a proxy. No Origin header, even for an allowed origin. The empty security alternative applies only when no server key is configured; otherwise send the server key via Bearer or x-api-key in addition to the control header.",
+      "x-forbidden-headers": ["Origin"],
+      "parameters": [{
+        "in": "header",
+        "name": "X-Splash-Control",
+        "description": "Required exactly once on GET and POST. This is not a secret or an authentication mechanism.",
+        "required": true,
+        "schema": {"type": "string", "const": "1"},
+        "example": "1"
+      }],
+      "get": {
+        "operationId": "getSteering",
+        "summary": "Read loaded names and the current ordered default",
+        "responses": {
+          "200": {
+            "description": "Snapshot for this server process. Use its revision for the next update.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Snapshot"},
+                "example": {"revision": 42, "loaded": ["ru", "verbosity"], "active": []}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "post": {
+        "operationId": "replaceSteering",
+        "summary": "Replace the entire default for future jobs, in order",
+        "description": "Each example starts from the GET example independently. Send application/json with a single Content-Length, no transfer encoding or compression. The schema describes the object after the HTTP layer drops top-level null fields.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/Replacement"},
+              "examples": {
+                "single": {"value": {"revision": 42, "active": [{"vector": "ru", "add_scale": 0.0727}]}},
+                "ordered": {
+                  "value": {
+                    "revision": 42,
+                    "active": [
+                      {"vector": "ru", "add_scale": 0.0727},
+                      {"vector": "verbosity", "proj_scale": 0, "add_scale": 0.05}
+                    ]
+                  }
+                },
+                "clear": {"value": {"revision": 42, "active": []}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "New snapshot with revision incremented, here after the ordered example. Replacing with the same list also increments it.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Snapshot"},
+                "example": {
+                  "revision": 43,
+                  "loaded": ["ru", "verbosity"],
+                  "active": [
+                    {"vector": "ru", "proj_scale": 0.0, "add_scale": 0.0727},
+                    {"vector": "verbosity", "proj_scale": 0.0, "add_scale": 0.05}
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "408": {"$ref": "#/components/responses/Timeout"},
+          "409": {"$ref": "#/components/responses/Conflict"},
+          "413": {"$ref": "#/components/responses/TooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMedia"},
+          "500": {"$ref": "#/components/responses/InternalError"},
+          "503": {"$ref": "#/components/responses/Overloaded"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "Bearer": {"type": "http", "scheme": "bearer"},
+      "ApiKey": {"type": "apiKey", "in": "header", "name": "x-api-key"}
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid JSON, length, fields, scales, duplicate or unloaded name, or inactive operation. Correct the request before retrying.",
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "steering vector not loaded", "type": "invalid_request_error", "code": "invalid_request_error"}}
+        }}
+      },
+      "Unauthorized": {
+        "description": "Missing or invalid server key.",
+        "headers": {"WWW-Authenticate": {"schema": {"type": "string", "const": "Bearer"}}},
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "invalid or missing API key", "type": "invalid_request_error", "code": "authentication_error"}}
+        }}
+      },
+      "Forbidden": {
+        "description": "Not local TCP, incorrect or duplicate control header, or Origin present. Earlier Host/Origin checks can instead report code forbidden.",
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "local steering control only", "type": "invalid_request_error", "code": "invalid_request_error"}}
+        }}
+      },
+      "Timeout": {
+        "description": "HTTP I/O timed out. Check current state before retrying.",
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "HTTP I/O timed out", "type": "invalid_request_error", "code": "request_timeout"}}
+        }}
+      },
+      "Conflict": {
+        "description": "Stale revision. GET again, reconcile the other writer's selection and submit only if still intended.",
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "steering settings changed; refresh before retrying", "type": "invalid_request_error", "code": "invalid_request_error"}}
+        }}
+      },
+      "TooLarge": {
+        "description": "POST body exceeds --max-request-size.",
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "request body is 134217729 bytes; limit is 134217728 bytes (--max-request-size)", "type": "invalid_request_error", "code": "request_too_large"}}
+        }}
+      },
+      "UnsupportedMedia": {
+        "description": "Use a single JSON content type and no compression.",
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error", "code": "invalid_request_error"}}
+        }}
+      },
+      "InternalError": {
+        "description": "Server error. Re-read state if the outcome of an update is uncertain.",
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "internal server error", "type": "server_error", "code": "internal_server_error"}}
+        }}
+      },
+      "Overloaded": {
+        "description": "Frontend request or body capacity exhausted. Observe Retry-After.",
+        "headers": {"Retry-After": {"schema": {"type": "integer"}}},
+        "content": {"application/json": {
+          "schema": {"$ref": "#/components/schemas/Error"},
+          "example": {"error": {"message": "frontend request capacity is exhausted", "type": "server_error", "code": "frontend_overloaded"}}
+        }}
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["message", "type", "code"],
+            "properties": {
+              "message": {"type": "string"},
+              "type": {"type": "string", "enum": ["invalid_request_error", "server_error"]},
+              "code": {"type": "string"}
+            }
+          }
+        }
+      },
+      "Revision": {
+        "type": "integer",
+        "description": "Copy the latest revision exactly as a JSON integer token (no decimal point or exponent). Random initial value per process."
+      },
+      "VectorName": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 63,
+        "pattern": "^(?!\\s)(?!.*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f]+$",
+        "x-maxUtf8Bytes": 63,
+        "description": "Exact case-sensitive name from loaded, not a path. Server additionally checks printable Unicode, no outer whitespace and at most 63 UTF-8 bytes (not characters)."
+      },
+      "Scale": {
+        "type": "number",
+        "default": 0,
+        "description": "Finite, signed float32 range including subnormals; omit to use zero.",
+        "minimum": -3.4028234663852886e+38,
+        "maximum": 3.4028234663852886e+38,
+        "anyOf": [
+          {"const": 0},
+          {"maximum": -1.401298464324817e-45},
+          {"minimum": 1.401298464324817e-45}
+        ]
+      },
+      "Operation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["vector"],
+        "properties": {
+          "vector": {"$ref": "#/components/schemas/VectorName"},
+          "proj_scale": {"$ref": "#/components/schemas/Scale"},
+          "add_scale": {"$ref": "#/components/schemas/Scale"}
+        }
+      },
+      "Replacement": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["revision", "active"],
+        "properties": {
+          "revision": {"$ref": "#/components/schemas/Revision"},
+          "active": {
+            "type": "array",
+            "maxItems": 8,
+            "uniqueItems": true,
+            "x-uniqueBy": "vector",
+            "description": "Use [] to turn steering off. Each name must occur in loaded and appear at most once in this list.",
+            "items": {
+              "$ref": "#/components/schemas/Operation",
+              "description": "Send at least one nonzero scale.",
+              "anyOf": [
+                {"required": ["proj_scale"], "properties": {"proj_scale": {"not": {"const": 0}}}},
+                {"required": ["add_scale"], "properties": {"add_scale": {"not": {"const": 0}}}}
+              ]
+            }
+          }
+        }
+      },
+      "Snapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["revision", "loaded", "active"],
+        "properties": {
+          "revision": {"$ref": "#/components/schemas/Revision", "minimum": 0},
+          "loaded": {
+            "type": "array", "maxItems": 8, "uniqueItems": true,
+            "items": {"$ref": "#/components/schemas/VectorName"}
+          },
+          "active": {
+            "type": "array", "maxItems": 8, "uniqueItems": true,
+            "description": "Both scales are returned. CLI startup defaults can include a zero/zero operation; omit it when posting.",
+            "items": {
+              "$ref": "#/components/schemas/Operation",
+              "required": ["vector", "proj_scale", "add_scale"]
+            }
+          }
+        }
+      }
+    }
+  }
+}

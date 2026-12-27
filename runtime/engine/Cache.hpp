@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 #include "AwakeClock.hpp"
@@ -33,6 +34,7 @@ namespace splash::engine {
 struct PromptIdentity final {
   std::span<const ImageSpan> images;
   CacheSalt salt;
+  bool reusePrefix = true;  // Lookup policy only, not part of the block key.
 };
 
 struct CacheLookup final {

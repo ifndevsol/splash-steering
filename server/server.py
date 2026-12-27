@@ -1,3 +1,4 @@
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 """HTTP routing and serving-process startup; each API's handlers live in dialects/."""
 
 import argparse
@@ -480,6 +481,19 @@ class FrontendHandler(BaseHTTPRequestHandler):
         else:
             self._send(200, CHAT_HTML, "text/html; charset=utf-8")
 
+    def _steering_control(self, body=None, deadline=None):
+        if (
+            not self.server.local_only
+            or not isinstance(self.client_address, tuple)
+            or not ipaddress.ip_address(self.client_address[0]).is_loopback
+            or self.headers.get_all("X-Splash-Control") != ["1"]
+            or "Origin" in self.headers
+        ):
+            self.safe_error(APIError(403, "local steering control only"), log=False)
+            return
+        live = self.app.live_steering
+        self.send_json(200, live.snapshot() if body is None else live.replace(body))
+
     def _get_health(self):
         if self.app.backend.runtime.exit_overdue:
             self.send_json(503, {"status": "engine_exit_overdue"})
@@ -911,6 +925,8 @@ ROUTES = {
     ("GET", "/health"): Route(FrontendHandler._get_health, public=True),
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
+    ("GET", "/v1/steering"): Route(FrontendHandler._steering_control),
+    ("POST", "/v1/steering"): Route(FrontendHandler._steering_control),
     ("GET", "/metrics"): Route(FrontendHandler._get_metrics),
     ("GET", dialects.responses.RESPONSE_PATH): Route(dialects.responses.get),
     ("DELETE", dialects.responses.RESPONSE_PATH): Route(dialects.responses.delete),
@@ -1278,6 +1294,32 @@ class ListenError(Exception):
     """The HTTP server cannot listen at its address."""
 
 
+def _steering_names(args):
+    names = []
+    for path in args.steering_vec:
+        with open(path, "rb") as source:
+            header = source.read(128)
+        if len(header) != 128 or header[:8] != b"SVEC0001":
+            raise OptionError("invalid SVEC header")
+        try:
+            name = header[48:112].split(b"\0", 1)[0].decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise OptionError("invalid SVEC name encoding") from error
+        if (
+            not name
+            or not name.isprintable()
+            or name != name.strip()
+            or len(name.encode()) > 63
+            or name in names
+        ):
+            raise OptionError("invalid or duplicate SVEC name")
+        names.append(name)
+    selected = [op[0] for op in args.steering_default]
+    if len(set(selected)) != len(selected) or not set(selected).issubset(names):
+        raise OptionError("duplicate or unloaded --steering-default")
+    return names
+
+
 class OptionError(Exception):
     """An option the served model's family cannot follow."""
 
@@ -1480,6 +1522,9 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            steering_aliases=dict(args.steering_alias),
+            steering_names=_steering_names(args),
+            steering_defaults=args.steering_default,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.

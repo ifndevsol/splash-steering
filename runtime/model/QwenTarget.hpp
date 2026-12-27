@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 #include "Model.hpp"
@@ -23,6 +24,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -60,6 +62,7 @@ using QwenMixerWeights = std::variant<QwenGdnWeights, QwenAttentionWeights>;
 
 class ExpertStore;
 class SparseRowStore;
+class SteeringBank;
 
 // `experts` and `streamedTable` are set where the routed experts or the table stream from their files.
 struct QwenTargetWeightsBase {
@@ -209,6 +212,7 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  SteeringSpec steering{};
 };
 
 // Chunk rows whose embeddings an image gives in place of its placeholder tokens.
@@ -242,6 +246,14 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+
+  // Decode gets its rows from the layout, but still needs each lane's steering.
+  static QwenTargetPrefillSequence forDecode(uint32_t lane, SteeringSpec steering, kv::ChunkedPrefillParams chunk,
+                                             std::span<const metal::MetalBuffer> pages, metal::MetalBuffer index,
+                                             metal::MetalBuffer auxiliary) {
+    return {.lane = lane, .request = {.steering = steering}, .chunk = chunk, .pageTables = pages,
+            .indexTable = std::move(index), .auxiliaryIn = std::move(auxiliary)};
+  }
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -458,6 +470,10 @@ public:
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
   // For tests: the table rows that a lane's rows of the last step read, in row order.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
+
+  void setSteeringBank(std::shared_ptr<const SteeringBank> bank) noexcept {
+    steeringBank_ = std::move(bank);
+  }
 
 protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
@@ -680,6 +696,7 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  std::shared_ptr<const SteeringBank> steeringBank_;
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

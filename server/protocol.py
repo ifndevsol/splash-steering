@@ -1,3 +1,4 @@
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 """The native protocol's server side: encodes client frames, decodes engine events."""
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIIIIff")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -81,7 +82,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 142
+assert _REQUEST.size == 154
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -332,6 +333,10 @@ class RequestFrame:
     head_tokens: int = 0
     # The engine keeps the reply's state before its first call.
     call_opening: tuple[int, ...] = call_opening()
+    # Optional runtime activation steering vector name and scales.
+    steering_vector_name: str = ""
+    steering_proj_scale: float = 0.0
+    steering_add_scale: float = 0.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -780,7 +785,9 @@ def _request_frame(request: RequestFrame) -> bytearray:
     scores_offset = spans_offset + _IMAGE_SPAN.size * len(spans)
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
-    frames_offset = start_offset + 4 * len(start)
+    steering_bytes = request.steering_vector_name.encode("utf-8")
+    steering_offset = start_offset + 4 * len(start)
+    frames_offset = steering_offset + len(steering_bytes)
     payload_bytes = frames_offset + 4 * len(frames) - FRAME_HEADER_BYTES
     frame = _frame(FrameType.REQUEST, payload_bytes, request.request_id)
     _REQUEST.pack_into(
@@ -807,6 +814,9 @@ def _request_frame(request: RequestFrame) -> bytearray:
         request.head_tokens,
         len(start),
         *request.call_opening,
+        len(steering_bytes),
+        request.steering_proj_scale,
+        request.steering_add_scale,
     )
     for index, span in enumerate(spans):
         _IMAGE_SPAN.pack_into(
@@ -826,7 +836,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
-        view[start_offset:frames_offset] = memoryview(start).cast("B")
+        view[start_offset:steering_offset] = memoryview(start).cast("B")
+        view[steering_offset:frames_offset] = steering_bytes
         view[frames_offset:] = memoryview(frames).cast("B")
     return frame
 

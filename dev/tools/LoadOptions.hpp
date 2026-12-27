@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 // The options with which the native tools that load a model (the runtime
@@ -138,13 +139,13 @@ inline void guardHostMemory(metal::MetalBackend &backend) {
   });
 }
 
-// Loads the model in `root` under guardHostMemory, refusing weights past the automatic memory budget of a start.
+// Reject weights over the start budget before allocating, including explicitly sized stores.
 [[nodiscard]] inline model::LoadedModel loadModel(metal::MetalBackend &backend, const std::filesystem::path &root,
                                                   const model::ModelDescriptor &descriptor,
-                                                  const model::ModelLoadOptions &options) {
+                                                  const model::ModelLoadOptions &options, uint64_t maximumMemoryBytes = 0) {
   const DeviceCapabilities &device = backend.capabilities();
   const uint64_t bytes = weightBytes(root, descriptor, options);
-  const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, 0,
+  const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, maximumMemoryBytes,
                                                                      device.physicalMemoryBytes);
   if (bytes > budget)
     throw std::runtime_error("the weights need " + std::to_string(bytes / engine::kMiB) +
@@ -166,7 +167,7 @@ inline void loadVision(const model::LoadedModel &model,
 // splash serve's memory plan (auto, its default), as the plan sizes them
 // (engine::planStreamedMemory): for a start of `options`' lanes on `backend`
 // with `operators`' plans, KV of `kvFormat` and states of `stateFormat`, at
-// the automatic context, without an SSD cache or the Neural Engine split,
+// the requested context (zero for automatic), without an SSD cache or the Neural Engine split,
 // under --max-memory `maximumMemoryBytes`, zero for none, beside the parts
 // `settings` loads whole (off) or streams through a SIZE, which `options`
 // holds (takeLoadOption). A part the plan holds whole loads with the weights,
@@ -178,7 +179,7 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
                               const model::ModelDescriptor &descriptor, const ops::ExecutionPlans &operators,
                               kv::Format kvFormat, ops::GdnStateFormat stateFormat,
                               uint64_t maximumMemoryBytes, const StreamedSettings &settings,
-                              model::ModelLoadOptions &options) {
+                              model::ModelLoadOptions &options, uint32_t requestedContextTokens = 0) {
   using Mode = engine::StreamedSetting::Mode;
   if (settings.experts.mode != Mode::Auto && settings.table.mode != Mode::Auto)
     return;
@@ -198,7 +199,7 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
       (settings.table.mode != Mode::Auto || !files.weights.tableBytes))
     return;
   const engine::StreamedMemoryResult planned = engine::planStreamedMemory(
-      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, 0, options.lanes));
+      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, requestedContextTokens, options.lanes));
   if (!planned.plan)
     throw std::runtime_error("the memory plan cannot hold " + descriptor.name + ": " + planned.error);
   if (settings.experts.mode == Mode::Auto)

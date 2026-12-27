@@ -1,3 +1,4 @@
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 import io
 import math
 import os
@@ -366,6 +367,24 @@ OPTIONS = {
             (["--strict-thinking"], "on"),
         ],
         [["--strict-thinking=yes"], ["--strict-thinking="], ["--strict-thinking=2"]],
+    ),
+    "--steering-vec": values(
+        "--steering-vec",
+        {"/tmp/refusal.svec": "/tmp/refusal.svec"},
+        (),
+        repeatable=True,
+    ),
+    "--steering-default": values(
+        "--steering-default",
+        {"ru:0:0.1": ("ru", 0.0, 0.1)},
+        ("ru:nan", "a,b"),
+        repeatable=True,
+    ),
+    "--steering-alias": values(
+        "--steering-alias",
+        {"qwen4-direct=refusal:1.0:0.0": ("qwen4-direct", ("refusal", 1.0, 0.0))},
+        ("bad", "bad=vec:nan", "bad name=vec:1.0"),
+        repeatable=True,
     ),
 }
 

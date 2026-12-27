@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
@@ -36,6 +37,7 @@
 #include <utility>
 
 #include <pthread.h>
+#include <sys/event.h>
 #include <unistd.h>
 
 namespace splash::metal {
@@ -161,6 +163,23 @@ constexpr std::chrono::milliseconds kHostStepCheckDelays[] = {std::chrono::milli
 constexpr uint32_t hostStepCheckLoads(std::chrono::milliseconds delay) noexcept {
     return static_cast<uint32_t>(4 * delay / kHostStepFastestLoad);
 }
+// Only the startup/recheck probe needs a precise release, not each decode step.
+// A coalesced sleep may outlast the GPU's bounded spin on a background thread.
+void waitForSpinProbe(std::chrono::milliseconds delay) {
+    const auto deadline = AwakeClock::now() + delay;
+    const int queue = kqueue();
+    if (queue >= 0) {
+        struct kevent timer, event;
+        EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_CRITICAL, delay.count(), nullptr);
+        const int count = kevent(queue, &timer, 1, &event, 1, nullptr);
+        close(queue);
+        if (count == 1 && !(event.flags & EV_ERROR)) return;
+    }
+    // On interruption or resource exhaustion, retain the original fallback
+    // without starting a second full delay. The caller still rejects late spins.
+    std::this_thread::sleep_until(deadline);
+}
+
 // Byte offset where host_step_wait writes the release it saw and its loads: a cache line past the CPU's counter.
 constexpr NSUInteger kHostStepSeenOffset = 128;
 // Built apart, as its compiler may refuse it, and loaded only for awake steps.
@@ -336,6 +355,10 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
             "unable to create Metal pipeline " + std::string(name) +
             ": " + errorDescription(error));
     }
+    // Steering reductions index 16 partial sums at most, one per SIMD group.
+    // Check once at creation, not on every dispatch in the decode loop.
+    if (name.starts_with("steer_") && result.threadExecutionWidth != 32)
+        throw MetalBackendError("steering requires a 32-wide Metal SIMD group");
     return result;
 }
 
@@ -421,6 +444,11 @@ struct SharedEvent::Impl {
 };
 
 struct BackendAsyncState {
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+    std::atomic<bool> traceSteps{false};
+    std::mutex traceMutex;
+    std::vector<HostStepTrace> stepTrace;
+#endif
     explicit BackendAsyncState(double commandTimeoutSeconds)
         : commandWatchdog(commandTimeoutSeconds) {}
 
@@ -607,6 +635,9 @@ struct HostSteps {
         std::optional<uint32_t> release;
         // The last buffer of an earlier step's beside dispatches, if any.
         __weak id<MTLCommandBuffer> besideBefore = nil;
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+        __weak id<MTLCommandBuffer> beside = nil, spin = nil;
+#endif
     };
     __strong id<MTLSharedEvent> readyEvent = nil;
     // The last buffer of beside dispatches handed on; the encoder's alone.
@@ -693,6 +724,15 @@ struct HostSteps {
         reported = true;
         for (const Step &step : steps) {
             id<MTLCommandBuffer> before = step.before, after = step.after;
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+            if (step.done && before && after && backend->traceSteps.load(std::memory_order_relaxed)) {
+                id<MTLCommandBuffer> beside = step.beside, spin = step.spin;
+                std::lock_guard traceLock(backend->traceMutex);
+                backend->stepTrace.push_back({sequence, step.ready, before.GPUStartTime, before.GPUEndTime,
+                                              step.pickup, step.done, after.GPUStartTime, after.GPUEndTime,
+                                              beside.GPUStartTime, beside.GPUEndTime, spin.GPUStartTime, spin.GPUEndTime});
+            }
+#endif
             if (!step.done || !before || !after || !step.timed) continue;
             HostStepTiming timing;
             timing.reachedSeconds = before.GPUEndTime;
@@ -1621,6 +1661,12 @@ struct MetalBackend::Impl {
         if (!made.next) failEncoding("unable to create Metal command buffer");
         steps->steps.push_back(
             {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
+#ifdef SPLASH_BACKEND_INSTRUMENTATION
+        if (asyncState->traceSteps.load(std::memory_order_relaxed)) {
+            steps->steps.back().beside = made.beside;
+            steps->steps.back().spin = made.awake;
+        }
+#endif
         if (made.beside) steps->lastBeside = made.beside;
         // Nothing may fail from here to the commit: `leading` holds the buffers handed on.
         leading.push_back(command);
@@ -1677,7 +1723,7 @@ struct MetalBackend::Impl {
             if (!buffer) fail("unable to create Metal command buffer");
             const uint32_t value = encodeSpin(spin, buffer, hostStepCheckLoads(delay), fail);
             [buffer commit];
-            std::this_thread::sleep_for(delay);
+            waitForSpinProbe(delay);
             const double released = awakeSeconds();
             release(spin.releases, value);
             [buffer waitUntilCompleted];
@@ -2685,6 +2731,16 @@ std::string MetalBackend::unhealthyReason() const {
 }
 
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
+void BackendInstrumentation::traceHostSteps(MetalBackend &backend, bool enabled) {
+    backend.impl_->asyncState->traceSteps.store(enabled, std::memory_order_relaxed);
+}
+
+std::vector<HostStepTrace> BackendInstrumentation::takeHostSteps(MetalBackend &backend) {
+    auto &state = *backend.impl_->asyncState;
+    std::lock_guard lock(state.traceMutex);
+    return std::exchange(state.stepTrace, {});
+}
+
 uint64_t BackendInstrumentation::submittedCommands(
     const MetalBackend &backend) {
     std::lock_guard lock(backend.impl_->asyncState->gateMutex);

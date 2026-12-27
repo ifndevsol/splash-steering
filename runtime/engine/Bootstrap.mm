@@ -1,4 +1,6 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "engine/Bootstrap.hpp"
+#include "model/SteeringSvec.hpp"
 #include "StderrLine.hpp"
 
 #include <algorithm>
@@ -409,7 +411,16 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         resources->memoryGovernor().allocationAdmission()(
             budget.sharedPrefillBytes + budget.sharedDecodeBytes, [&] {
               try {
-                modelRuntime = model::createRuntime(resources->modelContext());
+                auto context = resources->modelContext();
+                if (auto bank = context.model.steeringBank) {
+                  config.nativeLoop.findSteeringVector = [owner = resources.get()](std::string_view name) {
+                    return owner->findSteeringVector(name);
+                  };
+                  config.nativeLoop.steeringKey = [bank](uint32_t id, float proj, float add) {
+                    return bank->cacheKey(id, proj, add);
+                  };
+                }
+                modelRuntime = model::createRuntime(std::move(context));
               } catch (const metal::MetalAllocationError &error) {
                 refusal = error.what();
                 throw;

@@ -1,3 +1,4 @@
+// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
 
@@ -213,6 +214,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--steering-vec") {
+      if (value.empty())
+        throw UsageError("--steering-vec requires a file path");
+      resources.steeringVecPaths.emplace_back(value);
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }

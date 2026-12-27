@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "Please cite this project and link to its repository."
+title: "Splash Steering"
+type: software
+version: "1.0.0-rc.1"
+authors:
+  - name: "ifndevsol"
+    website: "https://github.com/ifndevsol"
+repository-code: "https://github.com/ifndevsol/splash-steering"
+license: Apache-2.0

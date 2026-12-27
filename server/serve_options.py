@@ -1,3 +1,4 @@
+# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 """Options that `splash serve` and the server share. Standard library only: the launcher
 parses them before .venv exists."""
 
@@ -7,11 +8,12 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
+from .errors import APIError
 from .http_security import validate_api_key
 from .protocol import (
     LEAST_GPU_SHARE_PERCENT,
@@ -327,6 +329,66 @@ def parse_served_model_name(value):
             "model alias must be a non-empty name without whitespace or URL delimiters"
         )
     return value
+
+
+def parse_steering_alias(value):
+    """A --steering-alias ALIAS=VECTOR[:PROJ[:ADD]] as (alias, (vector, proj, add))."""
+    alias, separator, spec = value.partition("=")
+    if not separator or not alias or not spec:
+        raise argparse.ArgumentTypeError(
+            "must be ALIAS=VECTOR[:PROJ_SCALE[:ADD_SCALE]]"
+        )
+    parse_served_model_name(alias)
+    if "," in spec:
+        if spec.count(",") >= 8:
+            raise argparse.ArgumentTypeError("too many steering vectors")
+        ops = [parse_steering_alias(alias + "=" + part)[1] for part in spec.split(",")]
+        try:
+            return alias, request_fields.steering_stack(ops)
+        except APIError as exc:
+            raise argparse.ArgumentTypeError(exc.message) from None
+    parts = spec.split(":")
+    if len(parts) > 3 or not parts[0]:
+        raise argparse.ArgumentTypeError(
+            "must be ALIAS=VECTOR[:PROJ_SCALE[:ADD_SCALE]]"
+        )
+    fields = {"vector": parts[0]}
+    for key, raw in zip(("proj_scale", "add_scale"), parts[1:]):
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+            if value == 0 and not Decimal(raw).is_zero():
+                raise ValueError  # Underflow before float32 validation.
+        except (ValueError, InvalidOperation):
+            raise argparse.ArgumentTypeError(
+                f"steering.{key} must be a finite float32 number"
+            ) from None
+        fields[key] = value
+    try:
+        return alias, request_fields.steering({"steering": fields})
+    except APIError as exc:
+        raise argparse.ArgumentTypeError(exc.message) from None
+
+
+def parse_steering_default(value):
+    if "," in value:
+        raise argparse.ArgumentTypeError("repeat --steering-default for each direction")
+    return parse_steering_alias("default=" + value)[1]
+
+
+def _steering_alias_text(entry):
+    alias, (vector, proj, add) = entry
+    if vector.startswith("\x1e"):
+        import struct
+
+        parts = []
+        for record in vector[3:].split("\x1e"):
+            name, bits = record.split("\x1f")
+            p, a = struct.unpack(">ff", bytes.fromhex(bits))
+            parts.append(f"{name}:{p}:{a}")
+        return alias + "=" + ",".join(parts)
+    return f"{alias}={vector}:{proj}:{add}"
 
 
 def parse_host(value):
@@ -1134,6 +1196,45 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--idle-sleep", text=_spelled("allow")),
     ),
+    ServeOption(
+        "--steering-vec",
+        "requests",
+        dict(
+            action="append",
+            type=str,
+            default=[],
+            metavar="PATH",
+            help="load a Qwen4 SVEC0001 file (repeat for up to 8 distinct names); "
+            "loading does not activate it. See /v1/steering for local control",
+        ),
+        engine=EngineArgument("--steering-vec"),
+    ),
+    ServeOption(
+        "--steering-default",
+        "requests",
+        dict(
+            action="append",
+            type=parse_steering_default,
+            default=[],
+            metavar="VEC[:PROJ[:ADD]]",
+            help="set an ordered default using the name inside a loaded file "
+            "(e.g. ru:0:0.1 for addition); repeat in order, no alias needed",
+        ),
+        text=lambda item: ":".join(map(str, item)),
+    ),
+    ServeOption(
+        "--steering-alias",
+        "requests",
+        dict(
+            action="append",
+            type=parse_steering_alias,
+            default=[],
+            metavar="ALIAS=VEC[:PROJ[:ADD]][,...]",
+            help="expose a steered model name in /v1/models with preset "
+            "projection/additive scales (repeatable)",
+        ),
+        text=_steering_alias_text,
+    ),
 )
 
 
@@ -1153,6 +1254,11 @@ def add_serve_arguments(parser, groups=None):
 
 
 def check_serve_arguments(parser, args):
+    names = set(args.served_model_name)
+    for alias, _ in args.steering_alias:
+        if alias in names or alias == getattr(args, "model", None):
+            parser.error(f"--steering-alias duplicates model name: {alias}")
+        names.add(alias)
     if args.announce_served_name and not args.served_model_name:
         parser.error("--announce-served-name needs --served-model-name")
     if args.max_cache_disk == 0:
@@ -1202,6 +1308,9 @@ def engine_argv(args):
             continue
         if isinstance(engine.at, int):
             positional[engine.at] = engine.text(value)
+        elif option.options.get("action") == "append":
+            for item in value:
+                flags.extend((engine.at, engine.text(item)))
         else:
             flags.extend((engine.at, engine.text(value)))
     return [positional[position] for position in sorted(positional)] + flags

@@ -1,0 +1,11 @@
+Splash Steering
+https://github.com/ifndevsol/splash-steering
+Copyright 2026 ifndevsol (original contributions only).
+
+Based on work from the Splash ecosystem (Apache License 2.0):
+Splash, Inco AI and contributors: https://github.com/incoai/splash
+SVEC0001 integration by liuzl:
+https://github.com/liuzl/splash/commit/e4ee1998d049b170d5251182aa1b7a92605cee31
+Reference vectors by Cudecnik (CC BY 4.0), not included:
+https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix
+See THIRD_PARTY_NOTICES for bundled upstream components.
