@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """The request fields every API reads alike.
 Standard library only: the launcher imports it before .venv exists."""
 
@@ -5,6 +6,7 @@ import hashlib
 
 from . import protocol as wire
 from .errors import APIError
+from .json_codec import UnderflowedFloat
 from .metrics import is_finite_number
 
 _PRIORITIES = {priority.name.lower(): priority for priority in wire.RequestPriority}
@@ -17,6 +19,7 @@ CHAT_GENERATION_FIELDS = (
     "seed",
     "priority",
     "cache_salt",
+    "steering",
 )
 
 
@@ -91,3 +94,58 @@ def cache_salt(body):
         salt.encode("utf-8", "surrogatepass"), digest_size=16, person=b"splash-salt"
     ).digest()
     return int.from_bytes(digest, "little")
+
+
+def steering_stack(ops):
+    if not 1 <= len(ops) <= 8:
+        raise APIError(400, "steering expects 1 to 8 operations")
+    names = {op[0] for op in ops}
+    if not all(names) or len(names) != len(ops):
+        raise APIError(400, "steering requires distinct nonempty vector names")
+    return tuple(ops)
+
+
+def steering(body, preset=()):
+    """An explicit stack overrides the alias or live preset; an empty object disables it."""
+    spec = body.get("steering")
+    if spec is None:
+        return preset
+    if isinstance(spec, list):
+        if len(spec) > 8:
+            raise APIError(400, "steering expects up to eight objects")
+        return steering_stack([steering_operation(op) for op in spec])
+    op = steering_operation(spec)
+    return (op,) if op[0] else ()
+
+
+def steering_operation(spec):
+    if not isinstance(spec, dict):
+        raise APIError(400, "steering must be an object")
+    # A typo must not turn a requested operation into a silent bypass of the preset.
+    if spec.keys() - {"vector", "proj_scale", "add_scale"}:
+        raise APIError(400, "unknown steering operation field")
+    vector = spec.get("vector", "")
+    if not isinstance(vector, str):
+        raise APIError(400, "steering.vector must be a string")
+    # SVEC0001 reserves a NUL in its 64-byte field.
+    # Reject controls (including NUL) and unpaired surrogates before encoding.
+    if not vector.isprintable() or vector != vector.strip():
+        raise APIError(
+            400, "steering.vector must be printable without outer whitespace"
+        )
+    if len(vector.encode("utf-8")) > 63:
+        raise APIError(400, "steering.vector exceeds 63 UTF-8 bytes")
+    proj_scale = spec.get("proj_scale", 0.0)
+    add_scale = spec.get("add_scale", 0.0)
+    for field, value in (("proj_scale", proj_scale), ("add_scale", add_scale)):
+        if (
+            not is_finite_number(value)
+            or isinstance(value, UnderflowedFloat)
+            or (value != 0 and not MIN_FLOAT32_SUBNORMAL <= abs(value) <= FLOAT32_MAX)
+        ):
+            raise APIError(400, f"steering.{field} must be a finite float32 number")
+    proj_scale = float(proj_scale)
+    add_scale = float(add_scale)
+    if spec and not vector:
+        raise APIError(400, "steering.vector is required; send {} to disable steering")
+    return vector, proj_scale, add_scale

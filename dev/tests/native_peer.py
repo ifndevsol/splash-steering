@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """The engine's side of the native wire; production is server/protocol.py."""
 
 import array
@@ -9,7 +10,7 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIII16s")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIII16sI")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
@@ -209,6 +210,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_start_count,
         call_tag,
         call_mark,
+        steering_count,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
@@ -247,17 +249,24 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
+    offset += 4 * (score_count + thinking_end_count + thinking_start_count)
     if flags & _SPAN_FRAMES:
-        counts = _words(
-            payload,
-            offset + 4 * (score_count + thinking_end_count + thinking_start_count),
-            span_count,
-        )
+        counts = _words(payload, offset, span_count)
+        offset += 4 * span_count
         spans = tuple(
             replace(span, frames=count, pool=_VIDEO_POOL if count > 1 else 1)
             for span, count in zip(spans, counts, strict=True)
         )
         flags &= ~_SPAN_FRAMES
+    steering = []
+    for _ in range(steering_count):
+        size, proj, add = struct.unpack_from("<Iff", payload, offset)
+        offset += 12
+        name = bytes(payload[offset : offset + size]).decode("utf-8")
+        steering.append((name, proj, add))
+        offset += size
+    if offset != len(payload):
+        raise ValueError("request lengths do not account for the whole payload")
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -280,6 +289,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         ),
         head_tokens,
         (call_tag, *_words(call_mark, 0, 4)),
+        tuple(steering),
     )
 
 

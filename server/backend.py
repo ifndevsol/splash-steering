@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """Native request submission, cancellation, recovery and completion ownership."""
 
 import collections
@@ -207,6 +208,7 @@ class Job:
     requested_max_new_tokens: int | None = None
     # A 128-bit hash of the request's cache_salt; zero without one.
     cache_salt: int = 0
+    steering: wire.Steering = ()
     latency: RequestLatency | None = None
 
     @property
@@ -1019,6 +1021,7 @@ class NativeBackend:
             thinking_budget=budget,
             head_tokens=job.head_tokens,
             call_opening=job.call_opening,
+            steering=job.steering,
         )
         return engine_runtime.GenerationRequest(
             frame,

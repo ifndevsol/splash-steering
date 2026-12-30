@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 import array
 import concurrent.futures
 import dataclasses
@@ -1244,6 +1245,19 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.assertEqual(kind, "error")
         self.assertEqual((error.status, error.code), (status, code))
         return error
+
+    def test_engine_retry_keeps_ordered_steering(self):
+        stack = (("style", 0, -0.25), ("ru", 0.5, 0))
+        job = dataclasses.replace(make_job(), steering=stack)
+        self.failed_before_its_first_token(job)
+        self.relaunch()
+        first, second = self.native.requests
+        self.assertEqual(first.frame.steering, stack)
+        self.assertEqual(second.frame.steering, stack)
+        call = self.native.calls[-1]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.complete(result=success_result(call))
+        self.assertEqual(self.events_to_terminal(job)[-1][0], "done")
 
     def test_request_without_output_is_rerun_once_and_completes(self):
         job = make_job()

@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 import itertools
 import random
 import struct
@@ -43,6 +44,7 @@ REQUEST_FIELDS = (
     "head_tokens",
     "thinking_start_count",
     *(f"call_opening_{at}" for at in range(5)),
+    "steering_count",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -149,6 +151,10 @@ def example_video_request():
 def client_messages():
     return {
         "request": example_request(),
+        "request_steering": replace(
+            example_request(),
+            steering=(("style", 0.25, -0.5), ("语气", -0.125, 0.03125)),
+        ),
         "request_image": example_image_request(),
         "image_pixels": example_image_pixels(),
         "request_score": example_score_request(),
@@ -369,6 +375,15 @@ def exact_json(size):
 
 
 class ProtocolPythonTests(unittest.TestCase):
+    def test_rejects_previous_wire_even_without_steering(self):
+        frame = p.serialize_message(example_request())
+        for version in (21, 0x8015):
+            self.assertNotEqual(struct.unpack_from("<H", frame, 4)[0], version)
+            ready = bytearray(read_golden()["ready"])
+            struct.pack_into("<H", ready, 4, version)
+            with self.assertRaises(p.ProtocolError):
+                decode_event(bytes(ready))
+
     def assert_protocol_error(self, failure_class, code, callback):
         with self.assertRaises(p.ProtocolError) as caught:
             callback()
@@ -383,6 +398,28 @@ class ProtocolPythonTests(unittest.TestCase):
             code,
             lambda: decode_event(native_peer.serialize_event(event)),
         )
+
+    def test_ordered_steering_follows_span_frame_counts(self):
+        stack = (("style", 0.25, -0.5), ("语气", -0.125, 0.03125))
+        video = replace(example_video_request(), steering=stack)
+        data = p.serialize_message(video)
+        expected = (
+            struct.pack("<III", 1, 2, 2)
+            + struct.pack("<Iff", 5, 0.25, -0.5)
+            + b"style"
+            + struct.pack("<Iff", 6, -0.125, 0.03125)
+            + "语气".encode()
+        )
+        self.assertTrue(data.endswith(expected))
+        ((message, _raw),) = native_peer.ClientFrameReader().feed(data)
+        self.assertEqual(message, video)
+        # The maximum stack costs eight length/scale headers and eight names.
+        full = tuple((str(i) * 63, 1, 0) for i in range(8))
+        bare = p.serialize_message(example_request())
+        frame = p.serialize_message(replace(example_request(), steering=full))
+        self.assertEqual(len(frame) - len(bare), 8 * (12 + 63))
+        ((message, _raw),) = native_peer.ClientFrameReader().feed(frame)
+        self.assertEqual(message.steering, full)
 
     def test_a_video_group_is_a_span_of_two_frames(self):
         """After the thinking tokens; images alone carry none."""

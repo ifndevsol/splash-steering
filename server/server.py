@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """HTTP routing and serving-process startup; each API's handlers live in dialects/."""
 
 import argparse
@@ -509,6 +510,19 @@ class FrontendHandler(BaseHTTPRequestHandler):
         else:
             self._send(200, CHAT_HTML, "text/html; charset=utf-8")
 
+    def _steering_control(self, body=None, deadline=None):
+        if (
+            not self.server.local_only
+            or not isinstance(self.client_address, tuple)
+            or not ipaddress.ip_address(self.client_address[0]).is_loopback
+            or self.headers.get_all("X-Splash-Control") != ["1"]
+            or "Origin" in self.headers
+        ):
+            self.safe_error(APIError(403, "local steering control only"), log=False)
+            return
+        live = self.app.live_steering
+        self.send_json(200, live.snapshot() if body is None else live.replace(body))
+
     def _get_health(self):
         if self.app.backend.runtime.exit_overdue:
             self.send_json(503, {"status": "engine_exit_overdue"})
@@ -937,6 +951,8 @@ ROUTES = {
     ("GET", "/health"): Route(FrontendHandler._get_health, public=True),
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
+    ("GET", "/v1/steering"): Route(FrontendHandler._steering_control),
+    ("POST", "/v1/steering"): Route(FrontendHandler._steering_control),
     ("GET", "/metrics"): Route(FrontendHandler._get_metrics),
     ("GET", dialects.responses.RESPONSE_PATH): Route(dialects.responses.get),
     ("DELETE", dialects.responses.RESPONSE_PATH): Route(dialects.responses.delete),
@@ -1304,6 +1320,45 @@ class ListenError(Exception):
     """The HTTP server cannot listen at its address."""
 
 
+def _steering_names(args):
+    if len(args.steering_vec) > 8:
+        raise OptionError("at most eight --steering-vec files")
+    names = []
+    for path in args.steering_vec:
+        try:
+            with open(path, "rb") as source:
+                header = source.read(128)
+        except OSError as error:
+            raise OptionError(f"cannot read --steering-vec: {error}") from error
+        if len(header) != 128 or header[:8] not in (b"SVEC0001", b"SVEC0002"):
+            raise OptionError("invalid SVEC header")
+        try:
+            raw, _, padding = header[48:112].partition(b"\0")
+            name = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise OptionError("invalid SVEC name encoding") from error
+        if (
+            not name
+            or not name.isprintable()
+            or name != name.strip()
+            or len(raw) > 63
+            or any(padding)
+            or name in names
+        ):
+            raise OptionError("invalid or duplicate SVEC name")
+        names.append(name)
+    selected = [op[0] for op in args.steering_default]
+    if len(set(selected)) != len(selected) or not set(selected).issubset(names):
+        raise OptionError("duplicate or unloaded --steering-default")
+    for alias, preset in args.steering_alias:
+        for name, _, _ in preset:
+            if name not in names:
+                raise OptionError(
+                    f"--steering-alias {alias} names unloaded vector {name}"
+                )
+    return names
+
+
 class OptionError(Exception):
     """An option the served model's family cannot follow."""
 
@@ -1375,6 +1430,9 @@ def main():
                 f"runs; it admits {admitted}",
                 error=True,
             )
+        # Do not advertise missing presets or load weights for a bad name.
+        # The native loader validates payloads, masks and target compatibility.
+        steering_names = _steering_names(args)
         thinking_key = load_thinking_key()
         print_status(f"Loading · {args.model}")
         serve_record.entered(args.serve_record, "loading")
@@ -1507,6 +1565,9 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            steering_aliases=dict(args.steering_alias),
+            steering_names=steering_names,
+            steering_defaults=args.steering_default,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.

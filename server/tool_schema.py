@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """Tool and response-format schema normalization and llguidance grammars."""
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from jsonschema import validators
 from jsonschema.exceptions import SchemaError
 
 from .errors import APIError
+from .json_codec import UnderflowedFloat
 from .schema_validation import (
     GRAMMAR_BOUND_KEYWORDS,
     MAX_GRAMMAR_BOUND,
@@ -549,6 +551,7 @@ JSON_TYPES = {
     bool: "boolean",
     int: "integer",
     float: "number",
+    UnderflowedFloat: "number",
     str: "string",
     list: "array",
     dict: "object",

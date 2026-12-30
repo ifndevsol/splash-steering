@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "AllocationFailure.hpp"
 #include "LoopFixture.hpp"
 #include "ProtocolPeer.hpp"
@@ -217,6 +218,47 @@ TEST(GenerationPromptBoundsTheReplayState) {
 
 // A request's cache salt reaches the engine: the same prompt starts cold under another salt and resumes under its own.
 // A Done event reports the tokens read from blocks another request computed.
+TEST(OrderedSteeringWire) {
+  engine::NativeLoopConfig config;
+  config.engine.maxContext = 1024;
+  config.findSteeringVector = [](std::string_view name) {
+    return name.empty() || name.front() < 'a' || name.front() > 'h' ? -1 : name.front() - 'a';
+  };
+  config.steeringKey = [](uint32_t id, float, float) { return std::array<uint64_t, 2>{id + 1u, 42}; };
+  LoopFixture fixture(config);
+  fixture.clockStep = 0.25;
+  fixture.loop.announceReady(protocol::peer::kTestReady);
+  const auto send = [&](uint64_t id, std::vector<protocol::SteeringOperation> ops) {
+    auto frame = request(id);
+    frame.steering = std::move(ops);
+    require(fixture.loop.receive(protocol::peer::serialize(frame)), "steering frame failed");
+    runUntilIdle(fixture.loop);
+  };
+  const protocol::SteeringOperation a{"a", 0, 0.125F}, b{"b", 1, 0};
+  send(1, {a, b});
+  send(2, {b, a});
+  send(3, {a, b});
+  send(4, {a, a});
+  send(5, {a, {"b", std::numeric_limits<float>::quiet_NaN(), 0}});
+  std::vector<protocol::SteeringOperation> full;
+  for (char c = 'a'; c <= 'h'; ++c) full.push_back({std::string(63, c), 0, 0.125F});
+  send(6, full);
+  send(7, {{"unknown", 0, 1}});
+  send(8, {a, {"b", 0, 0}});
+  send(9, {a});
+  send(10, {a, {"b", -0.0F, 0}});
+  std::unordered_map<uint64_t, uint32_t> hits;
+  unsigned errors = 0;
+  for (const auto &event : fixture.events()) {
+    if (const auto *start = std::get_if<protocol::StartEvent>(&event))
+      hits[start->requestId] = start->matchedPromptTokens;
+    errors += std::holds_alternative<protocol::ErrorEvent>(event);
+  }
+  require(errors == 3 && hits.size() == 7 && hits.at(1) == 0 && hits.at(2) == 0 && hits.at(3) > 0 &&
+              hits.at(6) == 0 && hits.at(8) == 0 && hits.at(9) > 0 && hits.at(10) > 0,
+          "stack validation or ordered cache separation failed");
+}
+
 TEST(CacheSaltAndDeduplicationCrossTheWire) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;

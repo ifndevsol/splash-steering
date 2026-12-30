@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "engine/Types.hpp"
@@ -16,7 +17,8 @@
 // server/protocol.py does the reverse; both must agree on every byte.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 21;
+// Keep the steering wire distinct from upstream v21 and the previous fork.
+inline constexpr uint16_t kProtocolVersion = 0x8016;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -143,12 +145,14 @@ validateLimits(const ProtocolLimits &limits);
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
 //  122 callOpening: u32 tag, 4 u32 mark
+//  142 u32 steering operation count, zero without steering
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the score tokens, the thinking end tokens, the
 // thinking start tokens and, with kSpanFramesFlag, a u32 frame count for each
-// image span, which holds one frame without it.
-inline constexpr uint64_t kRequestFixedBytes = 142;
+// image span, which holds one frame without it. Last come the ordered steering
+// operations: u32 name byte count, f32 projection, f32 addition, UTF-8 name.
+inline constexpr uint64_t kRequestFixedBytes = 146;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // An end holds at least one token. Only a model that opens its thinking itself has a start.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
@@ -162,6 +166,13 @@ inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
 // The request ends with its image spans' frame counts.
 inline constexpr uint32_t kSpanFramesFlag = 1U << 5;
 static_assert(!((kReturnProgressFlag | kSpanFramesFlag) & kRequestFlagBits));
+
+struct SteeringOperation {
+  std::string name;
+  float projScale = 0.0F;
+  float addScale = 0.0F;
+  bool operator==(const SteeringOperation &) const = default;
+};
 
 struct RequestFrame {
   uint64_t requestId = 0;
@@ -191,6 +202,7 @@ struct RequestFrame {
   engine::CacheSalt cacheSalt;
   // Only where a budget caps the thinking; never on a score request.
   std::optional<ThinkingBudget> thinkingBudget;
+  std::vector<SteeringOperation> steering;
 
   bool operator==(const RequestFrame &) const = default;
 };

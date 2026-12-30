@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """The native protocol's server side: encodes client frames, decodes engine events."""
 
 from __future__ import annotations
@@ -13,7 +14,8 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 21
+# Steering extends the stock v21 request layout even for empty stacks.
+PROTOCOL_VERSION = 0x8016
 # Magic, protocol version, frame type and payload length.
 FRAME_HEADER_BYTES = 16
 STATUS_SCHEMA_VERSION = 9
@@ -43,7 +45,8 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIIII")
+_STEERING = struct.Struct("<Iff")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -81,7 +84,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 142
+assert _REQUEST.size == 146
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -304,6 +307,9 @@ def call_opening(tag=None, mark=()):
     return (_ANY_TOKEN if tag is None else tag, *padding, *mark)
 
 
+Steering: TypeAlias = tuple[tuple[str, float, float], ...]
+
+
 @dataclass(slots=True, frozen=True)
 class RequestFrame:
     request_id: int
@@ -332,6 +338,7 @@ class RequestFrame:
     head_tokens: int = 0
     # The engine keeps the reply's state before its first call.
     call_opening: tuple[int, ...] = call_opening()
+    steering: Steering = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -781,7 +788,13 @@ def _request_frame(request: RequestFrame) -> bytearray:
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
     frames_offset = start_offset + 4 * len(start)
-    payload_bytes = frames_offset + 4 * len(frames) - FRAME_HEADER_BYTES
+    steering_offset = frames_offset + 4 * len(frames)
+    steering_bytes = bytearray()
+    for name, proj, add in request.steering:
+        data = name.encode("utf-8")
+        steering_bytes.extend(_STEERING.pack(len(data), proj, add))
+        steering_bytes.extend(data)
+    payload_bytes = steering_offset + len(steering_bytes) - FRAME_HEADER_BYTES
     frame = _frame(FrameType.REQUEST, payload_bytes, request.request_id)
     _REQUEST.pack_into(
         frame,
@@ -807,6 +820,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
         request.head_tokens,
         len(start),
         *request.call_opening,
+        len(request.steering),
     )
     for index, span in enumerate(spans):
         _IMAGE_SPAN.pack_into(
@@ -827,7 +841,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
         view[start_offset:frames_offset] = memoryview(start).cast("B")
-        view[frames_offset:] = memoryview(frames).cast("B")
+        view[frames_offset:steering_offset] = memoryview(frames).cast("B")
+        view[steering_offset:] = steering_bytes
     return frame
 
 

@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """Fakes of the engine, the served harness, and its requests and answers."""
 
 import base64
@@ -1072,6 +1073,9 @@ def main_args(**overrides):
             "allow_idle_sleep": False,
             "no_webui": False,
             "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,
+            "steering_vec": [],
+            "steering_alias": [],
+            "steering_default": [],
             "port": 0,
             "binary": "splash",
             "ple_memory": None,

@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """Tool calls as they read out of output, and values by their declared types."""
 
 import json
@@ -95,6 +96,7 @@ CONVERSIONS = (
     ({"type": ["string", "number"]}, "12:00", "12:00"),
     ({"type": ["string", "number"]}, "12", 12),
     ({"type": ["string", "number"]}, "2.0", 2.0),
+    ({"type": ["string", "number"]}, "1e-400", 0.0),
     ({"type": ["string", "integer"]}, "0800", "0800"),
     ({"type": ["string", "integer"]}, "2.0", "2.0"),
     ({"type": ["string", "boolean"]}, "1", "1"),
@@ -106,6 +108,8 @@ CONVERSIONS = (
     ({"allOf": [{"type": "integer"}, {"minimum": 0}]}, "5", 5),
     ({"enum": [1, 2, "x"]}, "1", 1),
     ({"enum": [1, 2, "x"]}, "x", "x"),
+    (json_codec.loads('{"const": 1e-400}'), "0", 0),
+    (json_codec.loads('{"enum": [1e-400]}'), "0", 0),
     ({}, '{"a": 1}', '{"a": 1}'),
     ({}, "7", "7"),
     ({}, "seven", "seven"),

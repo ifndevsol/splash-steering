@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "AwakeClock.hpp"
@@ -5,12 +6,14 @@
 #include "engine/Protocol.hpp"
 #include "engine/RuntimeMetrics.hpp"
 
+#include <array>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -28,6 +31,8 @@ struct NativeLoopConfig {
   std::function<void(bool)> holdingRequests;
   std::function<uint64_t()> unixMicros = systemUnixMicros;
   std::function<double()> monotonicMilliseconds = awakeMilliseconds;
+  std::function<int32_t(std::string_view)> findSteeringVector;
+  std::function<std::array<uint64_t, 2>(uint32_t, float, float)> steeringKey;
 };
 
 // The Engine's failure boundary: an exception is one EngineUnhealthy event and closes the connection.

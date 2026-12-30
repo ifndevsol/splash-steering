@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 import concurrent.futures
 import json
 import math
@@ -112,6 +113,12 @@ class JsonCodecTests(unittest.TestCase):
         self.assertEqual(json_codec.loads(json.dumps(wide)), wide)
         with self.assertRaises(ValueError):
             json_codec.loads(json.dumps([*wide, {"deep": json.loads(arrays(limit))}]))
+
+    def test_underflow_preserves_signed_zero_for_ordinary_json(self):
+        data = '[1e-400, -1.2E-400, 0e-400, -0.00e+42, "1e-400"]'
+        self.assertEqual(
+            json_codec.dumps(json_codec.loads(data)), json_codec.dumps(json.loads(data))
+        )
 
     def test_strict_loading_preserves_finite_numbers_and_numeric_strings(self):
         data = '{"values":[1.7976931348623157e308, 5e-324, -0.0, 12345678901234567890, "1e400"]}'

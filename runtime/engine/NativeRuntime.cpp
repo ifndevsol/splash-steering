@@ -1,9 +1,11 @@
+// Modified for activation steering. See NOTICE.
 #include "engine/NativeRuntime.hpp"
 #include "AwakeClock.hpp"
 #include "StderrLine.hpp"
 #include "metal/MetalBackend.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <limits>
 #include <stdexcept>
@@ -233,6 +235,30 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.flags = request.flags & kRequestFlagBits;
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
+    uint32_t seen = 0;
+    for (const auto &op : request.steering) {
+      const auto id = config_.findSteeringVector ? config_.findSteeringVector(op.name) : -1;
+      if (id < 0 || static_cast<uint32_t>(id) >= SteeringSpec::kCapacity ||
+          (seen & (1u << id)) || !config_.steeringKey) {
+        requestError(request.requestId, "invalid_request", "invalid, duplicate or unknown steering vector");
+        return true;
+      }
+      seen |= 1u << id;
+      engineRequest.steering.append({id, op.projScale, op.addScale});
+    }
+    // Preserve single-vector keys. Ordered transforms need order-sensitive salts.
+    uint64_t lo = 0, hi = 0;
+    for (const auto &op : engineRequest.steering.operations()) {
+      const auto key = config_.steeringKey(op.vectorId, op.projScale, op.addScale);
+      lo = std::rotl(lo, 17) ^ key[0];
+      hi = std::rotl(hi, 31) ^ key[1];
+    }
+    engineRequest.cacheSalt.lo ^= lo;
+    engineRequest.cacheSalt.hi ^= hi;
+    if (config_.findSteeringVector)
+      logLine("steering request=", request.requestId, " active=", engineRequest.steering.operations().size(),
+              " selected_mask=", seen);
+
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =

@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """Prepare API requests for generation."""
 
 import hashlib
@@ -186,6 +187,67 @@ class GenerationOptions:
     cache_salt: int
     # None for no cap.
     thinking_token_budget: int | None
+    steering: wire.Steering = ()
+
+
+class LiveSteering:
+    """Immutable per-job presets; control changes never mutate in-flight jobs."""
+
+    def __init__(self, names, defaults):
+        self._lock = threading.Lock()
+        self._names = tuple(names)
+        # Avoid stale writes across restarts. Keep integers exact in JS.
+        self._revision = secrets.randbits(48)
+        self._ops = self._compile(tuple(defaults))
+
+    def _compile(self, ops):
+        if any(name not in self._names for name, _, _ in ops):
+            raise APIError(400, "steering vector not loaded")
+        return request_fields.steering_stack(ops) if ops else ()
+
+    def preset(self):
+        with self._lock:
+            return self._ops
+
+    def _snapshot(self):
+        return {
+            "revision": self._revision,
+            "loaded": list(self._names),
+            "active": [
+                dict(vector=n, proj_scale=p, add_scale=a) for n, p, a in self._ops
+            ],
+        }
+
+    def snapshot(self):
+        with self._lock:
+            return self._snapshot()
+
+    def replace(self, body):
+        active = body.get("active")
+        if (
+            set(body) != {"revision", "active"}
+            or type(body["revision"]) is not int
+            or not isinstance(active, list)
+            or len(active) > 8
+        ):
+            raise APIError(
+                400, "expected revision and an array of up to eight operations"
+            )
+        ops = []
+        for item in active:
+            op = request_fields.steering_operation(item)
+            if not any(op[1:]):
+                raise APIError(400, "omit inactive directions from active")
+            ops.append(op)
+        preset = self._compile(ops)
+        with self._lock:
+            if self._revision != body["revision"]:
+                raise APIError(
+                    409, "steering settings changed; refresh before retrying"
+                )
+            self._ops = preset
+            self._revision += 1
+            return self._snapshot()
 
 
 class Frontend:
@@ -212,6 +274,9 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        steering_aliases=None,
+        steering_names=(),
+        steering_defaults=(),
     ):
         # What the engine reported when it became ready. A relaunch may lower the context: read max_context for that.
         served = backend.runtime.capabilities
@@ -247,8 +312,14 @@ class Frontend:
         if announce_served_name and not names:
             raise ValueError("announce_served_name needs a served model name")
         self.response_model = names[0] if announce_served_name else model
+        self.steering_aliases = dict(steering_aliases or {})
+        self.live_steering = LiveSteering(steering_names, steering_defaults)
         # The reported name comes first, as clients configure themselves from the first entry of /v1/models.
-        self.model_names = tuple(dict.fromkeys((self.response_model, model, *names)))
+        self.model_names = tuple(
+            dict.fromkeys(
+                (self.response_model, model, *names, *self.steering_aliases.keys())
+            )
+        )
         # Overrides every request's own reasoning options; None leaves them alone.
         self.reasoning_effort = reasoning_effort
         if (
@@ -1275,6 +1346,10 @@ class Frontend:
             raise APIError(400, "seed must be a 64-bit integer")
         # -1 asks for a random seed; other negative ones are taken as their 64 bits.
         seed = secrets.randbits(64) if seed == -1 else seed % 2**64
+        model_name = body.get("model")
+        preset_steering = self.live_steering.preset()
+        if isinstance(model_name, str):
+            preset_steering = self.steering_aliases.get(model_name, preset_steering)
         return GenerationOptions(
             wire.SamplingParameters(top_k=top_k, **numbers),
             stop_sequences,
@@ -1283,6 +1358,7 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+            request_fields.steering(body, preset_steering),
         )
 
     def _thinking_token_budget(self, body):
@@ -1321,6 +1397,7 @@ class Frontend:
             deadline=deadline,
             priority=options.priority,
             cache_salt=options.cache_salt,
+            steering=options.steering,
             stop_sequences=options.stop_sequences,
             flags=flags,
             public_id=secrets.token_hex(16),
