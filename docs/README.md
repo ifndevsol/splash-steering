@@ -1,4 +1,9 @@
+<!-- Modified for activation steering. See NOTICE. -->
 # Splash documentation
+
+[Activation steering](steering.md) · [Инструкция](steering.ru.md) · [使用指南](steering.zh-CN.md) ·
+[Control API](steering.openapi.json) · [SVEC](svec.md) ·
+[Architecture and model coverage](steering-runtime.md) · [Reproduce the tests](steering-validation.md).
 
 These documents run from using Splash to working on it:
 

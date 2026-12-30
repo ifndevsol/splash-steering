@@ -1,3 +1,4 @@
+<!-- Modified for activation steering. See NOTICE. -->
 # API
 
 Splash serves OpenAI's Chat Completions, Completions and Responses APIs and
@@ -24,6 +25,7 @@ empty; Messages requires it.
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases: the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`) and what [reasoning efforts](server.md#default-reasoning-effort) do |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
+| `GET`, `POST /v1/steering` | [Read or replace the live default](#activation-steering) over loopback TCP. [OpenAPI](steering.openapi.json) |
 | `POST /v1/memory/release` | Frees the model's memory now, as `--idle-release` does; the next request loads it again. No body, or `{}`. Answers `200` with `{"released": true, "weights": …}`; `409 engine_busy` while a request runs or the weights load; `503 engine_busy` when the engine does not answer within 5 s; `503 engine_recovering` or `server_shutdown`; `500 engine_failed` once the engine has stopped for good |
 | `POST /v1/gpu-share` | Sets `--gpu-share` while the server runs. The body is `{"percent": P}`, 50 to 100. Answers `200` with `{"gpu_share": …}`; `202` when the engine takes it only after a long command; `400` for another body, `401` without the key, `415` for a body not sent as JSON; `503 engine_busy`, `engine_recovering`, `server_shutdown` or `runtime_unavailable` |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
@@ -504,6 +506,55 @@ Limits:
 - A number with a bound is written without an exponent: `0.0001`, not `1e-4`.
 - Up to 64 whitespace characters may stand between two tokens of the JSON, enough
   to indent 15 levels by four spaces.
+
+## Activation steering
+
+[Examples and errors](steering.md) · [Инструкция](steering.ru.md) · [使用指南](steering.zh-CN.md) ·
+[OpenAPI 3.1](steering.openapi.json) · [SVEC formats and integrity checks](svec.md)
+
+See the [model and site matrix](steering-runtime.md). The examples use
+Qwen4-35B-A3B. Check the exact checkpoint, site and layer numbering. Equal
+width does not make vectors interchangeable. Unsupported sites are rejected.
+
+Pair the Python server with the native binary from this checkout. Its internal
+request layout (`0x8016`) is **not** compatible with 1.9.3. Load up to
+eight rank-one SVEC files via repeated `--steering-vec PATH`. Loading
+and selection are independent. Repeat `--steering-default NAME:PROJ:ADD`
+to select startup defaults in order. Each must have a nonzero projection or
+addition scale. These presets apply to generation, not score-only jobs.
+Use `--steering-alias` only to expose an additional name with its own preset.
+
+Each generation snapshots the current default when preparing its job.
+If the model has an explicit steering alias, that preset takes precedence.
+Omission and `null` keep the preset; `"steering":{}` bypasses it for this
+request. A single operation or a nonempty array replaces the whole preset,
+for example
+`"steering":[{"vector":"ru","add_scale":0.0727},{"vector":"style","add_scale":0.1}]`.
+Projection expects unit directions; addition uses the original scale.
+
+On a loopback-only TCP server, `GET /v1/steering` returns `loaded` (names),
+`active` (ordered operations) and a numeric `revision`. To replace the live
+selection, `POST /v1/steering` with JSON `{"revision":N,"active":[...]}`
+using the revision just read. An empty list turns steering off. Use distinct
+loaded names and at least one nonzero scale per operation. A stale revision
+returns 409; refresh rather than overwriting another client's choice. Both
+methods require exactly one `X-Splash-Control: 1`, no Origin header and the
+usual API authentication if configured. The peer must also be on loopback.
+Do not proxy these routes to external clients.
+These changes affect future jobs until restart. A new vector file or layer
+mask requires a reload. Already generated conversation text stays intact.
+
+Each operation uses its own masks. At a shared layer and site each operation
+reads the previous result, including activation rounding. Projection usually does
+not commute with addition. Zero operations are omitted from the cache key.
+The native log counts resolved operations before cache lookup, not GPU calls.
+
+For [Cudecnik's Qwen4-35B-A3B vectors](https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix/tree/671ab98d43978f1dc621cb91310d75de6c75a3d2)
+(CC BY 4.0), verify the original GGUF against the author's SHA256SUMS before
+conversion. Use `.venv/bin/python -B dev/tools/gguf_to_svec.py INPUT.gguf OUTPUT.svec --name ru --mask ffn`
+for the Russian language vector. This rounds F32 to BF16 and preserves the
+layer numbers. No model weights are changed. Compare reasoning language
+separately from visible answer quality; the calibration is not a guarantee.
 
 ## Images and PDFs
 

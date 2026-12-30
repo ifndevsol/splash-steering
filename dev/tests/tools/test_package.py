@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 import contextlib
 import fcntl
 import hashlib
@@ -30,6 +31,7 @@ def write_distribution(path, names):
 # Files as git tracks them for the installer and the server.
 SHIPPED = (
     "LICENSE",
+    "NOTICE",
     "THIRD_PARTY_NOTICES",
     "install/__init__.py",
     "install/completions/models",

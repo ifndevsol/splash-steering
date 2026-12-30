@@ -16,6 +16,9 @@ def summarize(rows, *, blocks, pairs):
     groups = defaultdict(dict)
     for row in rows:
         width, count = int(row["width"]), int(row["n"])
+        # Widths may be inferred from the CSV; validate them independently.
+        if not 2 <= width <= 8192 or width % 2:
+            raise ValueError(f"invalid benchmark width: {width}")
         shape = width, row["dtype"], int(row["rows"]), row["mix"], count
         block, pair = int(row["block"]), int(row["pair"])
         arm = row["arm"]
@@ -72,17 +75,34 @@ def records(paths):
             yield from csv.DictReader(source)
 
 
+def parse_widths(value):
+    try:
+        return sorted(int(w) for w in value.split(","))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "expected widths as comma-separated integers"
+        ) from error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blocks", required=True, type=int)
     parser.add_argument("--pairs", required=True, type=int)
+    parser.add_argument(
+        "--widths",
+        metavar="W1,W2,...",
+        type=parse_widths,
+        help="require exactly these comma-separated widths (default: infer from CSV)",
+    )
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args()
     try:
         rows = list(
             summarize(records(args.files), blocks=args.blocks, pairs=args.pairs)
         )
-        widths = {r["width"] for r in rows}
+        widths = sorted({r["width"] for r in rows})
+        if args.widths is not None and args.widths != widths:
+            parser.error(f"expected widths {args.widths}, got {widths}")
         expected = {
             (w, dtype, nrows, mix, count)
             for w in widths

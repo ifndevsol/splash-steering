@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified for activation steering. See NOTICE.
 """Build the runtime-only macOS archive and its Homebrew formula."""
 
 import argparse
@@ -20,7 +21,7 @@ PYTHON_URL = (
 )
 PYTHON_SHA256 = "149038dd0c194c25d4616d7e42a35f67f2edee96412788f74115819b6a4c8548"
 # Splash's license and the notices of the third-party code it ships.
-LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES")
+LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES")
 # The GitHub repository releases are published from.
 REPOSITORY = "incoai/splash"
 ENGINE_FILES = ("splash", "splash.metallib")
