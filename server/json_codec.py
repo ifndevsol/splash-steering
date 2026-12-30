@@ -1,3 +1,4 @@
+# Modified for activation steering. See NOTICE.
 """Strict JSON and compact UTF-8 encoding for API payloads and retained state."""
 
 import json
@@ -28,10 +29,20 @@ def _reject_json_constant(value):
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+class UnderflowedFloat(float):
+    """Signed zero from a nonzero JSON literal, for fields that must reject it."""
+
+    __slots__ = ()
+
+
 def _finite_json_float(value):
     number = float(value)
     if not math.isfinite(number):
         raise ValueError("JSON number is outside the supported range")
+    # The decoder already checked the syntax. Look only for a nonzero digit
+    # before the exponent, without building an arbitrary-precision number.
+    if number == 0 and re.match(r"-?[0.]*[1-9]", value):
+        return UnderflowedFloat(number)
     return number
 
 

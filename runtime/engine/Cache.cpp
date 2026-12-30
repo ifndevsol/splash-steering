@@ -1,4 +1,3 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #include "engine/Cache.hpp"
 
 #include "AwakeClock.hpp"
@@ -270,7 +269,7 @@ void Cache::endRequest(uint64_t requestId) {
 
 size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_t> prompt,
                           PromptIdentity identity) const {
-  if (!identity.reusePrefix || prompt.empty())
+  if (prompt.empty())
     return 0;
   // Leave one real input token to regenerate request-specific anchor logits.
   const size_t maximumBlocks = (prompt.size() - 1) / KvCache::pageTokens;
@@ -4110,6 +4109,11 @@ PersistStatus Cache::persist(uint64_t block) {
                       : tier_->acquireSlot(parts, model::DiskBudget::Draw::Cache, into);
       if (!slot)
         return settled(PersistStatus::Refused);
+      // Making room may have taken the point itself, and with it the window unit the write would read.
+      if (!states_.contains(block)) {
+        giveSlotBack(slot, parts, into != nullptr);
+        return settled(PersistStatus::Unneeded);
+      }
       if (!startKvWrite(id, std::move(slot), parts, into != nullptr, WriteClass::Persist))
         return settled(inFlight ? PersistStatus::Started : PersistStatus::Busy);
       // Mark the copy as used now, or a demotion could take the first copies of the point being written.

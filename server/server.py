@@ -1,9 +1,10 @@
-# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+# Modified for activation steering. See NOTICE.
 """HTTP routing and serving-process startup; each API's handlers live in dialects/."""
 
 import argparse
 import atexit
 import errno
+import io
 import ipaddress
 import json
 import math
@@ -66,7 +67,6 @@ from .http_security import (
 from .images import (
     MAX_ASPECT,
     MAX_IMAGE_BYTES,
-    MAX_JPEG_SOURCE_PIXELS,
     MAX_SOURCE_PIXELS,
 )
 from .latency import RequestLatency
@@ -184,6 +184,26 @@ class Collected:
     called: bool = False
 
 
+class _ClientWriter(io.BufferedIOBase):
+    """What a handler writes to its client. Any error but a timeout, such as EHOSTDOWN, means
+    that the client has left: a reset, not a fault of the server."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        try:
+            self.connection.sendall(data)
+        except TimeoutError:
+            raise
+        except OSError as error:
+            raise ConnectionResetError from error
+        return len(data)
+
+
 class FrontendHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     methods = "GET, HEAD, POST, DELETE, OPTIONS"
@@ -199,6 +219,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
         super().setup()
         self.connection.settimeout(HTTP_IO_TIMEOUT)
+        self.wfile = _ClientWriter(self.connection)
 
     def _set_tcp_options(self, options):
         # macOS refuses TCP options on a UNIX socket.
@@ -245,6 +266,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if self.request_version not in {"HTTP/1.0", "HTTP/1.1"}:
             self.close_connection = True
             self.send_error(505, "HTTP version not supported")
+            return False
+        # Its slot may have gone to another connection while its head was still being read.
+        if not self.server.connections.arrived(self.connection):
+            self.close_connection = True
             return False
         # finish() drains the body if no handler reads it; without a valid length, up to
         # the most that the server accepts.
@@ -371,7 +396,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if len(encodings) > 1 or (
             encodings and encodings[0].strip().lower() != "identity"
         ):
-            raise APIError(415, "content encoding is not supported")
+            raise APIError(
+                415,
+                "compressed request bodies are not supported; turn compression off in "
+                "the client (in TypeSafe's SDKs, set compression to false)",
+            )
         content_types = self.headers.get_all("Content-Type", [])
         content_type = self.headers.get_content_type().lower()
         if len(content_types) != 1 or not (
@@ -546,7 +575,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "images": MAX_IMAGE_SPANS,
             "image_bytes": MAX_IMAGE_BYTES,
             "image_source_pixels": MAX_SOURCE_PIXELS,
-            "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,
+            "image_jpeg_source_pixels": MAX_SOURCE_PIXELS,
             "image_aspect": MAX_ASPECT,
             "pdf_bytes": MAX_PDF_BYTES,
             "pdf_pages": MAX_PAGES,
@@ -748,8 +777,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
         except BlockingIOError:
             return False
-        except (ConnectionError, TimeoutError):
-            # ETIMEDOUT: keepalive dropped the connection.
+        except OSError:
+            # A reset, keepalive's ETIMEDOUT, or a host or network out of reach.
             return True
 
     def collect(
@@ -772,7 +801,6 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.tool_policy,
                 job.public_id,
                 job.thinking,
-                job.answering,
                 structured=job.response_validator is not None,
                 streaming=streaming,
             )
@@ -783,8 +811,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 if kind == "tool":
                     if on_tool_delta is not None:
                         on_tool_delta(value)
-                # The request turned reasoning off, so none of it is sent.
-                elif kind == "content" or not job.reasoning_withheld:
+                else:
                     read[kind].append(value)
                     if on_text is not None:
                         on_text(kind, value)
@@ -818,15 +845,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if at_length and reader.reasoning and not reader.in_call:
             self.app.backend.thinking_counts.add(("thinking_open_at_length",))
             self._report(job, "Thinking", "open at the output limit")
-        # The client receives neither a call that was still held nor reasoning it turned off.
-        unseen = job.reasoning_withheld and reader.reasoning
+        # The client does not receive a call that was still held.
         return Collected(
             "".join(read["reasoning_content"]),
             content,
             calls,
             result,
             reader.reasoning,
-            cut=reader.call_streams if reader.in_call else at_length and not unseen,
+            cut=reader.call_streams if reader.in_call else at_length,
             called=bool(calls) and not (at_length or reader.in_call),
         )
 
@@ -1295,21 +1321,28 @@ class ListenError(Exception):
 
 
 def _steering_names(args):
+    if len(args.steering_vec) > 8:
+        raise OptionError("at most eight --steering-vec files")
     names = []
     for path in args.steering_vec:
-        with open(path, "rb") as source:
-            header = source.read(128)
-        if len(header) != 128 or header[:8] != b"SVEC0001":
+        try:
+            with open(path, "rb") as source:
+                header = source.read(128)
+        except OSError as error:
+            raise OptionError(f"cannot read --steering-vec: {error}") from error
+        if len(header) != 128 or header[:8] not in (b"SVEC0001", b"SVEC0002"):
             raise OptionError("invalid SVEC header")
         try:
-            name = header[48:112].split(b"\0", 1)[0].decode("utf-8")
+            raw, _, padding = header[48:112].partition(b"\0")
+            name = raw.decode("utf-8")
         except UnicodeDecodeError as error:
             raise OptionError("invalid SVEC name encoding") from error
         if (
             not name
             or not name.isprintable()
             or name != name.strip()
-            or len(name.encode()) > 63
+            or len(raw) > 63
+            or any(padding)
             or name in names
         ):
             raise OptionError("invalid or duplicate SVEC name")
@@ -1317,6 +1350,12 @@ def _steering_names(args):
     selected = [op[0] for op in args.steering_default]
     if len(set(selected)) != len(selected) or not set(selected).issubset(names):
         raise OptionError("duplicate or unloaded --steering-default")
+    for alias, preset in args.steering_alias:
+        for name, _, _ in preset:
+            if name not in names:
+                raise OptionError(
+                    f"--steering-alias {alias} names unloaded vector {name}"
+                )
     return names
 
 
@@ -1391,7 +1430,10 @@ def main():
                 f"runs; it admits {admitted}",
                 error=True,
             )
-        thinking_codec = ThinkingCodec(load_thinking_key())
+        # Do not advertise missing presets or load weights for a bad name.
+        # The native loader validates payloads, masks and target compatibility.
+        steering_names = _steering_names(args)
+        thinking_key = load_thinking_key()
         print_status(f"Loading · {args.model}")
         serve_record.entered(args.serve_record, "loading")
         # `held` is never read: it keeps an installation from collecting the assembly,
@@ -1464,8 +1506,9 @@ def main():
         )
         chat_templates = ChatTemplates(
             tokenizer,
-            override=custom,
+            override=custom or family.chat_format.template,
             opens_own_message=family.chat_format.opens_own_message,
+            efforts=family.chat_format.efforts,
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # By default a budget ends thinking as the template closes it, so that the next
@@ -1514,7 +1557,7 @@ def main():
             image_format=family.image_format,
             video_format=video_format,
             engine_binary=args.binary,
-            thinking_codec=thinking_codec,
+            thinking_codec=ThinkingCodec(thinking_key),
             response_store=dialects.responses.ResponseStore(),
             served_model_names=args.served_model_name,
             announce_served_name=args.announce_served_name,
@@ -1523,12 +1566,14 @@ def main():
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
             steering_aliases=dict(args.steering_alias),
-            steering_names=_steering_names(args),
+            steering_names=steering_names,
             steering_defaults=args.steering_default,
         )
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.
-        app.prompt_tokenizer.turns.persist(lambda: runtime.capabilities.replies_file)
+        app.prompt_tokenizer.turns.persist(
+            lambda: runtime.capabilities.replies_file, thinking_key
+        )
         server.app = app
         # The app takes the server as ready from this record alone.
         serve_record.ready(args.serve_record)

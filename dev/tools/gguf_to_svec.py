@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
-"""Convert Cudecnik GGUF control vectors to SVEC0001 for Splash's --steering-vec.
+# Modified for activation steering. See NOTICE.
+"""Convert GGUF or raw F32 control vectors to SVEC for Splash's --steering-vec.
 
-The source vectors are control vectors for Qwen4-35B-A3B by Cudecnik
+The original examples are control vectors for Qwen4-35B-A3B by Cudecnik
 (CC BY 4.0, huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix). Per the
 upstream README they are NOT vendored in this repository: download them at
 run time (hf_hub_download with a pinned revision, checked against SHA256SUMS)
 and feed the path here.
 
     python -m dev.tools.gguf_to_svec VECTOR.gguf OUTPUT.svec [--name NAME]
-                                     [--mask ffn|attn] [--hidden 2048]
+                                     [--mask SITE] [--hidden WIDTH] [--layers DEPTH]
+                                     [--raw-f32] [--window FIRST LAST]
 
 SVEC0001 layout, as runtime/model/SteeringSvec.cpp reads it:
 
@@ -22,8 +23,15 @@ SVEC0001 layout, as runtime/model/SteeringSvec.cpp reads it:
   crc32: IEEE CRC-32 (zlib.crc32, polynomial 0xEDB88320) over the 128-byte header
     with its crc field zeroed, then the payload
 
-The Cudecnik files carry one direction.<layer> tensor per layer (shape
-(hidden,), F32). This converter widens nothing: rank is 1 and F32 rounds to
+For --layers 65..1024 or a pre-merge FFN site, write SVEC0002.
+Flag 1 addresses the FFN branch before mixing rather than the residual.
+Additional little-endian pairs of u64 masks follow the same 128-byte header,
+then all BF16 rows. Both the additional masks and rows are covered by CRC.
+
+GGUF files must carry one zero-based direction.<layer> tensor per layer (shape
+(hidden,), F32). For a headerless little-endian matrix use --raw-f32 --layers L
+--hidden H [--window FIRST LAST]. Each of its L rows has H elements.
+This converter widens nothing: rank is 1 and F32 rounds to
 bf16 (round-to-nearest, ties-to-even) into the payload.
 """
 
@@ -34,11 +42,13 @@ import math
 import re
 import struct
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
-MAGIC = b"SVEC0001"
-VERSION = 1
+MAX_LAYERS = 1024
+MASKS = ("ffn", "attn", "ffn-branch", "branches")
+FFN_BRANCH = 1
 DTYPE_BF16 = 1
 HEADER = struct.Struct("<8sIIIIIIQQ64sIIII")
 assert HEADER.size == 128
@@ -102,8 +112,43 @@ class _Reader:
             raise GGUFError(f"unsupported GGUF value type {kind}")
 
 
-def read_vector_gguf(path: Path):
+def read_raw_f32(path: Path, hidden: int | None, depth: int | None):
+    """Headerless, row-major [logical layers, hidden]. Never infer a shape."""
+    if hidden is None or depth is None:
+        raise GGUFError("--raw-f32 needs both --hidden and --layers")
+    if (
+        type(hidden) is not int
+        or type(depth) is not int
+        or not 1 <= hidden <= _MAX_HIDDEN
+        or not 1 <= depth <= MAX_LAYERS
+        or depth * hidden * 4 > _MAX_FILE
+    ):
+        raise GGUFError(
+            f"expected 1..{MAX_LAYERS} layers of 1..{_MAX_HIDDEN} elements, at most 32 MiB"
+        )
+
+    row = struct.Struct(f"<{hidden}f")
+    layers = {}
+    with path.open("rb") as source:
+        for index in range(depth):
+            data = source.read(row.size)
+            if len(data) != row.size:
+                raise GGUFError(f"truncated F32 matrix at row {index}")
+            values = row.unpack(data)
+            if not all(map(math.isfinite, values)):
+                raise GGUFError(f"non-finite F32 value in row {index}")
+            layers[index] = (hidden, values)
+        if source.read(1):
+            raise GGUFError("trailing bytes in F32 matrix")
+    return layers
+
+
+def read_vector_gguf(path: Path, depth: int | None = None):
     """Read little-endian GGUF v3 control vectors as {layer: (width, values)}."""
+    # Do not silently change the output format on an unexpected index.
+    limit = 64 if depth is None else depth
+    if type(limit) is not int or not 1 <= limit <= MAX_LAYERS:
+        raise GGUFError(f"invalid logical depth: expected 1..{MAX_LAYERS}")
     with path.open("rb") as source:
         data = source.read(_MAX_FILE + 1)
     if len(data) > _MAX_FILE:
@@ -115,7 +160,7 @@ def read_vector_gguf(path: Path):
     if reader.u32() != 3:
         raise GGUFError(f"{path}: expected GGUF version 3")
     count, kv_count = reader.u64(), reader.u64()
-    if not 1 <= count <= 64 or kv_count > 65536:
+    if not 1 <= count <= limit or kv_count > 65536:
         raise GGUFError("invalid control vector tensor or metadata count")
     alignment = 32
     keys = set()
@@ -125,7 +170,16 @@ def read_vector_gguf(path: Path):
             raise GGUFError(f"duplicate metadata key {key!r}")
         keys.add(key)
         kind = reader.u32()
-        if key == "general.alignment":
+        # GLP also uses direction.N. Dropping its metadata can turn a
+        # projection into an addition at the wrong activation site.
+        if key.startswith("glp."):
+            raise GGUFError(
+                "GLP needs a reader that preserves its projection, site and scales"
+            )
+        if key == "general.architecture":
+            if kind != _KV_STRING or reader.string(65535) != "controlvector":
+                raise GGUFError("expected general.architecture = controlvector")
+        elif key == "general.alignment":
             if kind != 4:
                 raise GGUFError("general.alignment must be UINT32")
             alignment = reader.u32()
@@ -142,8 +196,10 @@ def read_vector_gguf(path: Path):
         if not match:
             raise GGUFError(f"unexpected tensor {name!r}")
         index = int(match[1])
-        if index >= 64 or index in offsets:
-            raise GGUFError(f"invalid or duplicate layer {index}")
+        if index >= limit or index in offsets:
+            raise GGUFError(
+                f"duplicate layer {index} or index outside [0, {limit}); set --layers for deeper models"
+            )
         if reader.u32() != 1:
             raise GGUFError(f"{name}: expected rank 1")
         width = reader.u64()  # GGUF v3 dimensions are always uint64.
@@ -188,6 +244,46 @@ def f32_to_bf16(value: float) -> int:
     return rounded
 
 
+def select_window(layers, depth, window):
+    """Keep the source depth. A window changes only the masks, not the geometry."""
+    depth = max(layers) + 1 if depth is None else depth
+    if type(depth) is not int or max(layers) >= depth:
+        raise GGUFError("source layers exceed --layers")
+    if window is not None:
+        first, last = window
+        if not 0 <= first <= last < depth <= MAX_LAYERS or not all(
+            i in layers for i in range(first, last + 1)
+        ):
+            raise GGUFError("--window requires every selected row to be present")
+        layers = {i: layers[i] for i in range(first, last + 1)}
+    return layers, depth
+
+
+def site_flags(site):
+    if site not in MASKS:
+        raise GGUFError("invalid steering mask")
+    return FFN_BRANCH if site in ("ffn-branch", "branches") else 0
+
+
+def svec_version(depth, site):
+    if site_flags(site) or depth > 64:
+        return b"SVEC0002", 2
+    return b"SVEC0001", 1
+
+
+def mask_pairs(bits, site, depth):
+    """The first pair lives in the base header; empty pages are significant."""
+    pairs = bytearray()
+    for offset in range(0, depth, 64):
+        word = (bits >> offset) & ((1 << 64) - 1)
+        pair = (
+            0 if site == "attn" else word,
+            word if site in ("attn", "branches") else 0,
+        )
+        pairs += struct.pack("<QQ", *pair)
+    return pairs
+
+
 def write_svec(
     path: Path,
     layers: dict[int, tuple[int, tuple[float, ...]]],
@@ -195,17 +291,35 @@ def write_svec(
     name: str,
     mask: str,
     hidden: int,
+    depth: int | None = None,
 ) -> None:
     if not layers:
         raise GGUFError("no direction tensors found")
-    if mask not in ("ffn", "attn"):
-        raise GGUFError("mask must be ffn or attn")
-    if not name.strip() or not name.isprintable() or len(name.encode()) >= NAME_BYTES:
+    flags = site_flags(mask)
+    if (
+        not name
+        or name.strip() != name
+        or not name.isprintable()
+        or len(name.encode()) >= NAME_BYTES
+    ):
         raise GGUFError("name must contain 1-63 printable UTF-8 bytes")
     if type(hidden) is not int or not 1 <= hidden <= _MAX_HIDDEN:
         raise GGUFError(f"invalid hidden size {hidden}")
-    if any(type(i) is not int or not 0 <= i < 64 for i in layers):
-        raise GGUFError("layer index must be in 0..63")
+    if any(type(i) is not int or not 0 <= i < MAX_LAYERS for i in layers):
+        raise GGUFError(f"layer index must be in 0..{MAX_LAYERS - 1}")
+    copies = 2 if mask == "branches" else 1
+    if len(layers) * hidden * 2 * copies > _MAX_FILE:
+        raise GGUFError("steering payload exceeds 32 MiB")
+
+    # A sparse mask on a repeated-weight target still has a logical extent.
+    if depth is None:
+        if max(layers) >= 64:
+            raise GGUFError("deep vectors require an explicit --layers")
+        depth = max(layers) + 1
+    if type(depth) is not int or not max(layers) < depth <= MAX_LAYERS:
+        raise GGUFError(
+            f"depth must cover all selected layers and be at most {MAX_LAYERS}"
+        )
 
     payload = bytearray()
     mask_value = 0
@@ -216,18 +330,19 @@ def write_svec(
         mask_value |= 1 << index
         payload += struct.pack(f"<{hidden}H", *(f32_to_bf16(v) for v in values))
 
-    ffn_mask, attn_mask = (mask_value, 0) if mask == "ffn" else (0, mask_value)
+    # Keep one row per set bit. A two-site file need not have identical rows,
+    # but this conversion uses the same source direction for both branches.
+    payload *= copies
+    masks = mask_pairs(mask_value, mask, depth)
     header = bytearray(
         HEADER.pack(
-            MAGIC,
-            VERSION,
-            max(layers) + 1,
+            *svec_version(depth, mask),
+            depth,
             hidden,
             1,
             DTYPE_BF16,
-            0,
-            ffn_mask,
-            attn_mask,
+            flags,
+            *struct.unpack_from("<QQ", masks),
             name.encode(),
             0,
             0,
@@ -235,45 +350,85 @@ def write_svec(
             0,
         )
     )
+    header += masks[16:]
     crc = zlib.crc32(payload, zlib.crc32(header))
     struct.pack_into("<I", header, CRC_OFFSET, crc)
-    path.write_bytes(header + payload)
+    # Native readers must see either the old file or the entire new one.
+    # Stage on the destination volume; never truncate through a link.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / "vector.svec"
+        staged.write_bytes(header + payload)
+        staged.replace(path)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("vector", type=Path, help="the Cudecnik GGUF control vector")
+    parser.add_argument(
+        "vector",
+        type=Path,
+        help="GGUF control vector (direction.N) or explicit --raw-f32 matrix",
+    )
     parser.add_argument("output", type=Path, help="the .svec file to write")
     parser.add_argument(
         "--name", default=None, help="vector name (default: the file stem)"
     )
     parser.add_argument(
         "--mask",
-        choices=("ffn", "attn"),
+        choices=MASKS,
         default="ffn",
-        help="which layer mask carries the directions (default: ffn, "
-        "the residual/hyper streams the Cudecnik README adds to)",
+        help="ffn: outgoing residual (default); attn: mixer branch. "
+        "On models with separate FFN branches, ffn-branch targets the FFN before merging "
+        "and branches applies the direction to both branches (SVEC0002).",
     )
     parser.add_argument(
         "--hidden",
         type=int,
-        default=2048,
-        help="model hidden size (Qwen4-35B-A3B: 2048)",
+        help="require this target width (default: infer from all input tensors)",
+    )
+    parser.add_argument(
+        "--layers",
+        type=int,
+        help="logical target depth; required for sparse loops or depth >64 (writes SVEC0002 at 65..1024)",
+    )
+    parser.add_argument(
+        "--raw-f32",
+        action="store_true",
+        help="read a headerless little-endian [layers, hidden] F32 matrix; supply both dimensions",
+    )
+    parser.add_argument(
+        "--window",
+        nargs=2,
+        type=int,
+        metavar=("FIRST", "LAST"),
+        help="select a complete window of zero-based rows, inclusive, without renumbering",
     )
     args = parser.parse_args()
 
     try:
         if args.output.exists() and args.output.samefile(args.vector):
             raise GGUFError("input and output refer to the same file")
-        layers = read_vector_gguf(args.vector)
+        layers = (
+            read_raw_f32(args.vector, args.hidden, args.layers)
+            if args.raw_f32
+            else read_vector_gguf(args.vector, args.layers)
+        )
+        layers, depth = select_window(layers, args.layers, args.window)
         name = args.vector.stem if args.name is None else args.name
-        write_svec(args.output, layers, name=name, mask=args.mask, hidden=args.hidden)
+        hidden = next(iter(layers.values()))[0] if args.hidden is None else args.hidden
+        write_svec(
+            args.output,
+            layers,
+            name=name,
+            mask=args.mask,
+            hidden=hidden,
+            depth=depth,
+        )
     except (GGUFError, OSError) as exc:
         parser.error(str(exc))
     indices = sorted(layers)
     print(
         f"{args.output}: {name} | layers {indices[0]}-{indices[-1]} ({len(indices)}) | "
-        f"hidden {args.hidden} | mask {args.mask} | {args.output.stat().st_size} bytes"
+        f"hidden {hidden} | mask {args.mask} | {args.output.stat().st_size} bytes"
     )
     return 0
 

@@ -14,3 +14,9 @@ install/download-token
 # Modified by ifndevsol: never publish local steering inputs or outputs.
 *.svec
 *.gguf
+*.safetensors
+*.f32
+!dev/tests/fixtures/**/expected.f32
+xcuserdata/
+*.xcuserstate
+DerivedData/

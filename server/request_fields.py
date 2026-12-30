@@ -1,12 +1,12 @@
-# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+# Modified for activation steering. See NOTICE.
 """The request fields every API reads alike.
 Standard library only: the launcher imports it before .venv exists."""
 
 import hashlib
-import struct
 
 from . import protocol as wire
 from .errors import APIError
+from .json_codec import UnderflowedFloat
 from .metrics import is_finite_number
 
 _PRIORITIES = {priority.name.lower(): priority for priority in wire.RequestPriority}
@@ -102,28 +102,23 @@ def steering_stack(ops):
     names = {op[0] for op in ops}
     if not all(names) or len(names) != len(ops):
         raise APIError(400, "steering requires distinct nonempty vector names")
-    if len(ops) == 1:
-        return ops[0]
-    # NativeRuntime::readSteering: exact float32 bits, no locale or decimal rounding.
-    records = (
-        name + "\x1f" + struct.pack(">ff", proj, add).hex() for name, proj, add in ops
-    )
-    return "\x1e1\x1e" + "\x1e".join(records), 0.0, 0.0
+    return tuple(ops)
 
 
-def steering(body, preset=("", 0.0, 0.0)):
-    """Optional runtime activation steering `(vector_name, proj_scale, add_scale)`.
-
-    An explicit ``steering`` object overrides `preset` (e.g. from a
-    ``--steering-alias`` model name).
-    """
+def steering(body, preset=()):
+    """An explicit stack overrides the alias or live preset; an empty object disables it."""
     spec = body.get("steering")
     if spec is None:
         return preset
     if isinstance(spec, list):
-        if len(spec) > 8 or not all(isinstance(op, dict) for op in spec):
+        if len(spec) > 8:
             raise APIError(400, "steering expects up to eight objects")
-        return steering_stack([steering({"steering": op}) for op in spec])
+        return steering_stack([steering_operation(op) for op in spec])
+    op = steering_operation(spec)
+    return (op,) if op[0] else ()
+
+
+def steering_operation(spec):
     if not isinstance(spec, dict):
         raise APIError(400, "steering must be an object")
     # A typo must not turn a requested operation into a silent bypass of the preset.
@@ -132,7 +127,7 @@ def steering(body, preset=("", 0.0, 0.0)):
     vector = spec.get("vector", "")
     if not isinstance(vector, str):
         raise APIError(400, "steering.vector must be a string")
-    # SVEC0001 reserves a NUL in its 64-byte field, even though the wire permits 256.
+    # SVEC0001 reserves a NUL in its 64-byte field.
     # Reject controls (including NUL) and unpaired surrogates before encoding.
     if not vector.isprintable() or vector != vector.strip():
         raise APIError(
@@ -143,14 +138,14 @@ def steering(body, preset=("", 0.0, 0.0)):
     proj_scale = spec.get("proj_scale", 0.0)
     add_scale = spec.get("add_scale", 0.0)
     for field, value in (("proj_scale", proj_scale), ("add_scale", add_scale)):
-        if not is_finite_number(value) or (
-            value != 0 and not MIN_FLOAT32_SUBNORMAL <= abs(value) <= FLOAT32_MAX
+        if (
+            not is_finite_number(value)
+            or isinstance(value, UnderflowedFloat)
+            or (value != 0 and not MIN_FLOAT32_SUBNORMAL <= abs(value) <= FLOAT32_MAX)
         ):
             raise APIError(400, f"steering.{field} must be a finite float32 number")
     proj_scale = float(proj_scale)
     add_scale = float(add_scale)
-    if (proj_scale != 0.0 or add_scale != 0.0) and not vector:
-        raise APIError(
-            400, "steering.vector is required when steering scales are non-zero"
-        )
+    if spec and not vector:
+        raise APIError(400, "steering.vector is required; send {} to disable steering")
     return vector, proj_scale, add_scale

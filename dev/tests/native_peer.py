@@ -1,6 +1,5 @@
-# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
-"""The engine's side of the native wire, for fake engines and golden tests;
-production is server/protocol.py."""
+# Modified for activation steering. See NOTICE.
+"""The engine's side of the native wire; production is server/protocol.py."""
 
 import array
 import json
@@ -11,7 +10,7 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIII16sIff")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIII16sI")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
@@ -22,8 +21,7 @@ _IMAGE_PIXELS = struct.Struct("<QI")
 
 
 def request_frame(**overrides) -> wire.RequestFrame:
-    """A valid text request with neutral values, each override replacing one
-    field."""
+    """A valid text request, each override replacing one field."""
     request = wire.RequestFrame(
         request_id=1,
         priority=wire.RequestPriority.NORMAL,
@@ -44,8 +42,7 @@ def request_frame(**overrides) -> wire.RequestFrame:
 
 
 def status_event(correlation_id: int = 1, **fields) -> wire.StatusJsonEvent:
-    """A schema-current status document of a ready, healthy engine; each field
-    replaces a top-level key, and None removes it."""
+    """The status document of a healthy engine; None removes a top-level key."""
     document = {
         "schema_version": wire.STATUS_SCHEMA_VERSION,
         "ready": True,
@@ -173,8 +170,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
 
 
 def serialize_event(event: wire.EngineEvent) -> bytes:
-    """Header and payload exactly as the engine writes them, without
-    validation, so fakes can send the server invalid events."""
+    """A frame without validation, so that fakes can send invalid events."""
     frame_type, payload = _event_payload(event)
     return (
         _HEADER.pack(b"SPLH", wire.PROTOCOL_VERSION, frame_type, len(payload)) + payload
@@ -185,9 +181,7 @@ def _words(payload: bytes, offset: int, count: int) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}I", payload, offset)
 
 
-# The request flag whose frame ends with its spans' frame counts
-# (server/protocol.py _SPAN_FRAMES); a span of two frames is a video's group,
-# pooled 2x2 by the one tower that takes them, Muse Glimmer's.
+# The flag whose frame ends with its spans' frame counts.
 _SPAN_FRAMES = 1 << 5
 _VIDEO_POOL = 2
 
@@ -216,9 +210,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_start_count,
         call_tag,
         call_mark,
-        steering_name_bytes,
-        steering_proj_scale,
-        steering_add_scale,
+        steering_count,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
@@ -257,23 +249,24 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
-    steering_offset = offset + 4 * (
-        score_count + thinking_end_count + thinking_start_count
-    )
-    steering_name = bytes(
-        payload[steering_offset : steering_offset + steering_name_bytes]
-    ).decode("utf-8")
+    offset += 4 * (score_count + thinking_end_count + thinking_start_count)
     if flags & _SPAN_FRAMES:
-        counts = _words(
-            payload,
-            steering_offset + steering_name_bytes,
-            span_count,
-        )
+        counts = _words(payload, offset, span_count)
+        offset += 4 * span_count
         spans = tuple(
             replace(span, frames=count, pool=_VIDEO_POOL if count > 1 else 1)
             for span, count in zip(spans, counts, strict=True)
         )
         flags &= ~_SPAN_FRAMES
+    steering = []
+    for _ in range(steering_count):
+        size, proj, add = struct.unpack_from("<Iff", payload, offset)
+        offset += 12
+        name = bytes(payload[offset : offset + size]).decode("utf-8")
+        steering.append((name, proj, add))
+        offset += size
+    if offset != len(payload):
+        raise ValueError("request lengths do not account for the whole payload")
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -296,19 +289,14 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         ),
         head_tokens,
         (call_tag, *_words(call_mark, 0, 4)),
-        steering_name,
-        steering_proj_scale,
-        steering_add_scale,
+        tuple(steering),
     )
 
 
 def decode_client_frame(
     frame_type: int, payload: bytes, patch: int = 16
 ) -> wire.ClientMessage:
-    """One client frame's message, read as the engine reads it but without
-    checking the rules the server's encoder already enforced. patch is the
-    side of an image's patch, the served tower's, which the engine knows and
-    the frame does not state: Qwen's 16 pixels, Inkling's 20."""
+    """A client frame's message as an engine of `patch`-sized patches reads it."""
     match frame_type:
         case wire.FrameType.REQUEST:
             return _decode_request(payload, patch)
@@ -351,8 +339,7 @@ class ClientFrameReader:
         self._patch = patch
 
     def feed(self, data) -> list[tuple[wire.ClientMessage, bytes]]:
-        """Each complete frame in what has arrived so far, as its message and
-        its raw bytes."""
+        """Each complete frame that has arrived, as its message and its raw bytes."""
         self._buffer.extend(data)
         frames = []
         while len(self._buffer) >= wire.FRAME_HEADER_BYTES:

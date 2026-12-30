@@ -1,4 +1,4 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "model/Model.hpp"
@@ -209,7 +209,7 @@ struct StartFound {
   uint32_t reuseEndTokens = 0;
 };
 
-// A completed command, or one pass of a prefill command.
+// A completed command, one pass of a prefill command, or an image unit, which has no input tokens.
 struct CompletedBatch {
   WorkKind kind = WorkKind::Decode;
   uint32_t width = 0;

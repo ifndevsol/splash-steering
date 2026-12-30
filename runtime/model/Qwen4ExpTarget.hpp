@@ -1,4 +1,3 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 // The Qwen4 architecture's target: every block reads a mix of the residual streams and adds its output to each of
@@ -39,9 +38,6 @@ public:
                          std::span<const uint32_t> path) override;
   void startVerifyReads() override;
   [[nodiscard]] PromptReads *promptReads() noexcept override;
-  // The hidden rows are the final mix, which the head reads without a norm.
-  void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
   // The GPU hashes the verify rows' n-grams, and a host step then stages the rows of a streamed table.
   void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const override;
   // Also writes the blocks that the accepted path completes into the lane's index.
@@ -89,7 +85,6 @@ private:
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
-  void addSteering(PrefillStep &step, uint32_t index, bool isAttn) const;
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const;
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 

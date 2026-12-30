@@ -1,55 +1,84 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #include "metal/abi/KernelABI.h"
 
+constant uint kSteeringWidth [[function_constant(STEERING_CONSTANT_WIDTH)]];
 
-// One threadgroup per row: optionally removes `proj_scale * dot(x, u) * u` and
-// adds `add_scale * u` in place on bf16 or fp32 activations (ops::Steering).
-template <uint threads, typename T, typename Row>
-inline void steer_one_row(Row x, device const bfloat *direction,
-                          threadgroup float *warp_dots,
-                          uint hidden, float proj_scale, float add_scale,
-                          uint tid, uint simd_lane, uint simd_id,
-                          device const bfloat *tail = nullptr, float tail_scale = 0.0f) {
-  float total_dot = 0.0f;
-  if (proj_scale != 0.0f) {
-    float partial = 0.0f;
-    for (uint col = tid; col < hidden; col += threads) {
-      partial += float(x[col]) * float(direction[col]);
-    }
-    const float warp_sum = simd_sum(partial);
-    if (simd_lane == 0u) {
-      warp_dots[simd_id] = warp_sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-      float acc = 0.0f;
-      for (uint w = 0u; w < threads / 32u; ++w) {
-        acc += warp_dots[w];
-      }
-      warp_dots[0] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    total_dot = warp_dots[0];
-  }
+static_assert(kSteeringColumns % kSteeringWide == 0 && kSteeringWide % kSteeringNarrow == 0 &&
+              kSteeringNarrow % kSteeringSimd == 0, "private rows and logical SIMD groups tile exactly");
+enum : uint { kSteeringDots = kSteeringWide / kSteeringSimd };
 
-  for (uint col = tid; col < hidden; col += threads) {
-    const float u = float(direction[col]);
-    const float v = float(x[col]) - proj_scale * total_dot * u + add_scale * u;
-    const T rounded = T(v);
-    x[col] = tail ? T(float(rounded) + tail_scale * float(tail[col])) : rounded;
+// Stage a per-lane skip for a residual epilogue. Never split the projection
+// for a neighbouring request: rounding the branch before the add would
+// change its output. Only a selected lane gets a separate BF16 branch.
+kernel void steer_mixer_residual(device const bfloat *input [[buffer(0)]],
+                                 device bfloat *activations [[buffer(1)]],
+                                 device const SplashLaneRows *layout [[buffer(2)]],
+                                 constant SteeringResidualParams &p [[buffer(3)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint2 grid [[threadgroups_per_grid]],
+                                 uint2 tid [[thread_position_in_threadgroup]],
+                                 uint2 threads [[threads_per_threadgroup]]) {
+  const bool active = (p.active >> group.y) & 1;
+  if (p.join && !active) return;
+  const SplashLaneRows lr = layout[group.y];
+  if (!lr.rows || lr.first >= p.rows || lr.rows > p.rows - lr.first) return;
+  for (ulong i = group.x; i < (p.last ? 1u : lr.rows); i += grid.x) {
+    const ulong row = lr.first + (p.last ? lr.rows - 1 : i);
+    const ulong dst = p.last ? group.y : row;
+    for (uint col = tid.x; col < p.hidden; col += threads.x) {
+      const ulong target = dst * p.hidden + col;
+      const bfloat skip = input[row * p.hidden + col];
+      if (p.join) activations[target] = bfloat(float(activations[target]) + float(skip));
+      else activations[target] = active ? bfloat(0) : skip;
+    }
   }
 }
 
-// Host selects only these two threadgroup sizes. Keep both loop strides
-// compile-time constants and size the reduction for the larger group.
-template <typename T, typename Row>
-inline void steer_dispatch(Row x, device const bfloat *direction,
+// Preserve the original left-to-right order across SIMD groups, even if a
+// pipeline with a smaller threadgroup had to fill the partials in waves.
+inline float steer_sum(threadgroup float *dots, uint tid) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!tid) {
+    float sum = 0.f;
+    for (uint w = 0; w < kSteeringDots; ++w) sum += dots[w];
+    dots[0] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return dots[0];
+}
+
+template <uint threads, typename T>
+inline float steer_dot(device const T *x, device const bfloat *direction, threadgroup float *dots,
+                       uint hidden, uint tid, uint lane, uint simd) {
+  for (uint base = 0; base < kSteeringWide; base += threads) {
+    float partial = 0.f;
+    for (uint col = tid + base; col < hidden; col += kSteeringWide)
+      partial += float(x[col]) * float(direction[col]);
+    const float warp = simd_sum(partial);
+    if (!lane) dots[simd + base / kSteeringSimd] = warp;
+  }
+  return steer_sum(dots, tid);
+}
+
+template <uint threads, typename T>
+inline void steer_one_row(device T *x, device const bfloat *direction, threadgroup float *dots,
+                          uint hidden, float proj, float add, uint tid, uint lane, uint simd) {
+  const float dot = proj == 0.f ? 0.f :
+      steer_dot<threads>(x, direction, dots, hidden, tid, lane, simd);
+  for (uint col = tid; col < hidden; col += threads) {
+    const float u = float(direction[col]);
+    x[col] = T(float(x[col]) - proj * dot * u + add * u);
+  }
+}
+
+template <typename T>
+inline void steer_dispatch(device T *x, device const bfloat *direction,
                            threadgroup float *dots, uint hidden, float proj, float add,
                            uint tid, uint lane, uint simd, uint threads) {
-  if (threads == 512u)
-    steer_one_row<512u, T>(x, direction, dots, hidden, proj, add, tid, lane, simd);
-  else if (threads == 128u)
-    steer_one_row<128u, T>(x, direction, dots, hidden, proj, add, tid, lane, simd);
+  if (threads == kSteeringWide)
+    steer_one_row<kSteeringWide, T>(x, direction, dots, hidden, proj, add, tid, lane, simd);
+  else if (threads == kSteeringNarrow)
+    steer_one_row<kSteeringNarrow, T>(x, direction, dots, hidden, proj, add, tid, lane, simd);
 }
 
 kernel void steer_bf16_rows(device bfloat *activations [[buffer(0)]],
@@ -62,9 +91,9 @@ kernel void steer_bf16_rows(device bfloat *activations [[buffer(0)]],
                             uint simd_id [[simdgroup_index_in_threadgroup]]) {
   if (row >= p.rows)
     return;
-  threadgroup float warp_dots[16];
-  steer_dispatch<bfloat>(activations + ulong(row) * p.hidden, direction, warp_dots,
-                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
+  threadgroup float warp_dots[kSteeringDots];
+  steer_dispatch(activations + ulong(row) * p.hidden, direction, warp_dots, p.hidden,
+                 p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
 }
 
 kernel void steer_f32_rows(device float *activations [[buffer(0)]],
@@ -74,12 +103,12 @@ kernel void steer_f32_rows(device float *activations [[buffer(0)]],
                            uint tid [[thread_position_in_threadgroup]],
                            uint simd_lane [[thread_index_in_simdgroup]],
                            uint threads [[threads_per_threadgroup]],
-                            uint simd_id [[simdgroup_index_in_threadgroup]]) {
+                           uint simd_id [[simdgroup_index_in_threadgroup]]) {
   if (row >= p.rows)
     return;
-  threadgroup float warp_dots[16];
-  steer_dispatch<float>(activations + ulong(row) * p.hidden, direction, warp_dots,
-                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
+  threadgroup float warp_dots[kSteeringDots];
+  steer_dispatch(activations + ulong(row) * p.hidden, direction, warp_dots, p.hidden,
+                 p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
 }
 
 kernel void steer_bf16_lane_rows(device bfloat *activations [[buffer(0)]],
@@ -90,15 +119,15 @@ kernel void steer_bf16_lane_rows(device bfloat *activations [[buffer(0)]],
                                  uint tid [[thread_position_in_threadgroup]],
                                  uint simd_lane [[thread_index_in_simdgroup]],
                                  uint threads [[threads_per_threadgroup]],
-                            uint simd_id [[simdgroup_index_in_threadgroup]]) {
+                                 uint simd_id [[simdgroup_index_in_threadgroup]]) {
   const uint token = row_in_stream / p.streams;
   const SplashLaneRows lr = lane_rows[p.lane];
   if (token >= p.lane_cap || token >= lr.rows || lr.first >= p.capacity || token >= p.capacity - lr.first)
     return;
-  threadgroup float warp_dots[16];
+  threadgroup float warp_dots[kSteeringDots];
   const ulong row = ulong(lr.first) * p.streams + row_in_stream;
-  steer_dispatch<bfloat>(activations + row * p.hidden, direction, warp_dots,
-                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
+  steer_dispatch(activations + row * p.hidden, direction, warp_dots, p.hidden,
+                 p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
 }
 
 kernel void steer_f32_lane_rows(device float *activations [[buffer(0)]],
@@ -109,53 +138,69 @@ kernel void steer_f32_lane_rows(device float *activations [[buffer(0)]],
                                 uint tid [[thread_position_in_threadgroup]],
                                 uint simd_lane [[thread_index_in_simdgroup]],
                                 uint threads [[threads_per_threadgroup]],
-                            uint simd_id [[simdgroup_index_in_threadgroup]]) {
+                                uint simd_id [[simdgroup_index_in_threadgroup]]) {
   const uint token = row_in_stream / p.streams;
   const SplashLaneRows lr = lane_rows[p.lane];
   if (token >= p.lane_cap || token >= lr.rows || lr.first >= p.capacity || token >= p.capacity - lr.first)
     return;
-  threadgroup float warp_dots[16];
+  threadgroup float warp_dots[kSteeringDots];
   const ulong row = ulong(lr.first) * p.streams + row_in_stream;
-  steer_dispatch<float>(activations + row * p.hidden, direction, warp_dots,
-                p.hidden, p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
+  steer_dispatch(activations + row * p.hidden, direction, warp_dots, p.hidden,
+                 p.proj_scale, p.add_scale, tid, simd_lane, simd_id, threads);
 }
 
-// Qwen4-35B: each thread owns a fixed subset of the 2048 columns for the
-// entire stack. Only the reduction crosses threads. Preserve the dtype of
-// each intermediate and the same summation order as steer_one_row.
+// Specialize the trip count, not the model or the number of directions.
+// A tid-dependent bound stops the compiler keeping this private tile in
+// registers. Retain a bounds check only for the final partial stripe.
+template <uint threads>
+inline bool steer_valid(uint col) {
+  return kSteeringWidth % threads == 0 || col < kSteeringWidth;
+}
+
 template <uint threads, typename T>
 inline void steer_private(device T *x, device const bfloat *thread *directions,
                           constant SteeringSequenceParams &p, threadgroup float *dots,
                           uint tid, uint lane, uint simd) {
-  constexpr uint cols = 2048u / threads;
-  T values[cols];
-  for (uint j = 0; j < cols; ++j) values[j] = x[tid + j * threads];
+  const uint cols = (kSteeringWidth + threads - 1) / threads;
+  T values[kSteeringColumns / threads];
+  for (uint j = 0; j < cols; ++j) {
+    const uint col = tid + j * threads;
+    if (steer_valid<threads>(col)) values[j] = x[col];
+  }
+  // Round to the activation type after *each* update, including an
+  // additive tail. Pre-summing directions is not bitwise equivalent.
   for (uint i = 0; i < p.count; ++i) {
     device const bfloat *dir = directions[i];
     const float proj = p.proj[i];
     float dot = 0.f;
     if (proj != 0.f) {
-      float part = 0.f;
-      for (uint j = 0; j < cols; ++j) part += float(values[j]) * float(dir[tid + j * threads]);
-      const float warp = simd_sum(part);
-      // Do not reuse dots until the previous broadcast has been consumed.
-      if (i) threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (!lane) dots[simd] = warp;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (!tid) {
-        float sum = 0.f;
-        for (uint w = 0; w < threads / 32u; ++w) sum += dots[w];
-        dots[0] = sum;
+      // Each SIMD group owns the same columns regardless of batch shape.
+      // A narrow launch evaluates the 16 partial sums in four waves.
+      constexpr uint waves = kSteeringWide / threads;
+      float partial[waves] = {};
+      for (uint j = 0; j < cols; ++j) {
+        const uint col = tid + j * threads;
+        if (steer_valid<threads>(col)) partial[j % waves] += float(values[j]) * float(dir[col]);
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      dot = dots[0];
+      // All groups must finish reading the previous broadcast before reuse.
+      if (i) threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint w = 0; w < waves; ++w) {
+        const float warp = simd_sum(partial[w]);
+        if (!lane) dots[simd + w * (threads / kSteeringSimd)] = warp;
+      }
+      dot = steer_sum(dots, tid);
     }
     for (uint j = 0; j < cols; ++j) {
-      const float u = float(dir[tid + j * threads]);
+      const uint col = tid + j * threads;
+      if (!steer_valid<threads>(col)) continue;
+      const float u = float(dir[col]);
       values[j] = T(float(values[j]) - proj * dot * u + p.add[i] * u);
     }
   }
-  for (uint j = 0; j < cols; ++j) x[tid + j * threads] = values[j];
+  for (uint j = 0; j < cols; ++j) {
+    const uint col = tid + j * threads;
+    if (steer_valid<threads>(col)) x[col] = values[j];
+  }
 }
 
 template <typename T>
@@ -175,7 +220,8 @@ kernel void steer_sequence(device T *activations [[buffer(0)]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint threads [[threads_per_threadgroup]],
                            uint simd [[simdgroup_index_in_threadgroup]]) {
-  if (group >= p.rows) return;
+  if (group >= p.rows || kSteeringWidth != p.hidden || p.hidden > kSteeringColumns ||
+      p.count > kSteeringDirections) return;
   ulong row = group;
   if (p.streams) {
     const SplashLaneRows lr = layout[p.lane];
@@ -183,34 +229,13 @@ kernel void steer_sequence(device T *activations [[buffer(0)]],
     if (token >= lr.rows || lr.first >= p.capacity || token >= p.capacity - lr.first) return;
     row += ulong(lr.first) * p.streams;
   }
-  // Each thread owns the same columns throughout. T rounds every update as
-  // in separate dispatches; only the shared reduction needs synchronization.
   device const bfloat *directions[kSteeringDirections] = {d0, d1, d2, d3, d4, d5, d6, d7};
-  threadgroup T values[kSteeringColumns];
-  threadgroup float dots[16];
+  threadgroup float dots[kSteeringDots];
   device T *x = activations + row * p.hidden;
-  if (p.hidden == 2048u) {
-    if (threads == 512u)
-      steer_private<512u>(x, directions, p, dots, tid, lane, simd);
-    else
-      steer_private<128u>(x, directions, p, dots, tid, lane, simd);
-    return;
-  }
-  // An additive tail needs no second reduction. Keep the rounded intermediate
-  // in registers rather than staging a whole row in threadgroup memory.
-  if (p.count == 2 && p.proj[1] == 0.0f) {
-    if (threads == 512u)
-      steer_one_row<512u, T>(x, d0, dots, p.hidden, p.proj[0], p.add[0], tid, lane, simd, d1, p.add[1]);
-    else
-      steer_one_row<128u, T>(x, d0, dots, p.hidden, p.proj[0], p.add[0], tid, lane, simd, d1, p.add[1]);
-    return;
-  }
-  for (uint col = tid; col < p.hidden; col += threads) values[col] = x[col];
-  for (uint i = 0; i < p.count; ++i) {
-    if (i) threadgroup_barrier(mem_flags::mem_threadgroup);
-    steer_dispatch<T>(values, directions[i], dots, p.hidden, p.proj[i], p.add[i], tid, lane, simd, threads);
-  }
-  for (uint col = tid; col < p.hidden; col += threads) x[col] = values[col];
+  if (threads == kSteeringWide)
+    steer_private<kSteeringWide>(x, directions, p, dots, tid, lane, simd);
+  else if (threads == kSteeringNarrow)
+    steer_private<kSteeringNarrow>(x, directions, p, dots, tid, lane, simd);
 }
 
 template [[host_name("steer_bf16_sequence")]] kernel decltype(steer_sequence<bfloat>) steer_sequence<bfloat>;

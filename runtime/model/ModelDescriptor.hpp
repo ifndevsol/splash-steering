@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "DFlashDraft.hpp"
@@ -6,11 +7,13 @@
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
 #include "MuseGlimmer.hpp"
+#include "NemoChonk.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "Qwen4Exp.hpp"
 #include "RopeScaling.hpp"
 #include "SafetensorsCheckpoint.hpp"
+#include "SteeringSvec.hpp"
 #include "ops/Vision.hpp"
 
 #include <cstdint>
@@ -21,17 +24,19 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
 namespace splash::model {
 
 using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
-                                  MuseGlimmerLayout>;
+                                  MuseGlimmerLayout, NemoChonkLayout>;
 
 // In the order refusals name them.
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{},  Qwen3_6MoeLayout{}, kQwen3_5_122BLayout,  Qwen4ExpLayout{},
-                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, MuseGlimmerLayout{}};
+                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, MuseGlimmerLayout{},
+                                      NemoChonkLayout{}};
 static_assert(std::apply([](const auto &...family) { return ((family.attentionNormMean > 0.0F) && ...); },
                          kFamilies),
               "every family states its attentionNormMean, by which its safetensors checkpoints' norm storage is told");
@@ -79,6 +84,33 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> loopAdapter;
   std::optional<LoraAdapterLayout> lora;
 
+  // Opt in by implementation, never by model name or coincident width. New
+  // targets must declare a boundary that their execution graph actually writes.
+  [[nodiscard]] SteeringLayout steeringLayout() const noexcept {
+    return std::visit([](const auto &layout) -> SteeringLayout {
+      using Layout = std::remove_cvref_t<decltype(layout)>;
+      if constexpr (std::is_same_v<Layout, Qwen4ExpLayout>) {
+        const SteeringLayout sites{.layers = layout.layers, .hiddenSize = layout.hiddenSize, .mixer = true,
+                                   .logical = layout.looped(), .ffnBranch = true};
+        if (!layout.looped()) return sites;
+        // A mask bit addresses a logical application, never all passes of a weight.
+        const uint32_t first = layout.loopFirstLayer, end = layout.loopEndLayer;
+        if (layout.layers <= kSvecMaxLayers && first < end && end <= layout.layers &&
+            uint64_t{layout.loopPasses - 1} * (end - first) <= layout.layers - end &&
+            layout.weightLayout().loopFits(first, end, layout.loopPasses, layout.loopMixerLayers))
+          return sites;
+      } else if constexpr (std::is_same_v<Layout, Inkling2LoopLayout>) {
+        return {layout.layers, layout.hiddenSize, true, true};
+      } else if constexpr (std::is_same_v<Layout, MuseGlimmerLayout> || std::is_same_v<Layout, NemoChonkLayout> ||
+                           std::is_same_v<Layout, Qwen3_8Layout> || std::is_same_v<Layout, Qwen3_6MoeLayout> ||
+                           std::is_same_v<Layout, FlintLayout>) {
+        return {layout.layers, layout.hiddenSize, true};
+      }
+      return {};
+    }, target);
+  }
+  [[nodiscard]] bool supportsSteering() const noexcept { return steeringLayout().layers != 0; }
+
   [[nodiscard]] bool hasVision() const noexcept {
     return visionSource != VisionSource::None;
   }
@@ -122,7 +154,7 @@ struct FamilyFacts final {
   std::string_view family;
   bool experts = false;
   bool recurrentState = false;
-  bool pleTable = false;
+  bool streamedTable = false;
   bool sparseKv = false;
   bool denseFfn = false;
   uint32_t contextTokens = 0;

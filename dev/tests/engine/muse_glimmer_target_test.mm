@@ -1,8 +1,10 @@
+// Modified for activation steering. See NOTICE.
 // Muse Glimmer's target on a small seeded GGUF of the family, against the fp32 reference forward of the same file
 // (dev/tools/muse_glimmer_reference.py).
 
 #include "Bfloat16.hpp"
 #include "MuseGlimmerFixtures.hpp"
+#include "SteeringChecks.hpp"
 #include "TargetHarness.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
@@ -182,6 +184,13 @@ public:
           ops::Int8Activations int8 = ops::Int8Activations::Off)
       : TargetHarness(backend, model, kLanes, kPromptRows, format, int8),
         hidden_(std::visit([](const auto &layout) { return layout.hiddenSize; }, model.descriptor.target)) {}
+
+  // The first of a start's prefill warmups, with a split given before it.
+  void warm(ops::AneFfn &split) {
+    model::RuntimeContext context = this->context();
+    context.aneFfn = &split;
+    static_cast<void>(model::Runtime(context).warmupPrefill(kCommandRows, model::PrefillWarmup::RunFirstLayers));
+  }
 
   // `passes` a command (BatchPlan::passes); a stop token does not end the request, so every decode cycle runs.
   Run run(std::span<const uint32_t> ids, std::span<const uint32_t> commands, uint32_t passes, uint32_t cycles = 0,
@@ -467,6 +476,7 @@ int runBitwise(Loaded &loaded) {
     ops::AneFfn ane(loaded.backend, operators.linear(), model::aneFfnLayers(model), {1, 1},
                     {ops::AneFfn::kMinimumRows, ops::AneFfn::kTwoStepRows}, nullptr, std::nullopt,
                     ops::AneFfn::End::PostNorm);
+    if (!failing) wide.warm(ane);
     const Run run = wide.run(ids, whole, 1, 1, &ane);
     require(ane.retired() == (failing != 0), "the split stopped without a fault, or not at one");
     return run;
@@ -514,6 +524,7 @@ int main(int argc, char **argv) {
       if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
+      if (bitwise) splash::test::SteeringChecks(loaded.backend, loaded.model).check();
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);
       std::printf(failures ? "muse-glimmer-target: %d failures\n" : "muse-glimmer-target: passed\n", failures);
       return failures ? 1 : 0;

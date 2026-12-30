@@ -1,6 +1,7 @@
 // Paired measurements of the production Splash steering paths. No model or server.
-// Arguments: METALLIB EVEN_PAIRS BLOCK. One timed command = 36 ordered stacks.
+// Arguments: METALLIB EVEN_PAIRS BLOCK [WIDTH]. One timed command = 36 ordered stacks.
 #import <Foundation/Foundation.h>
+#include "metal/abi/Steering.h"
 #include "ops/Steering.hpp"
 
 #include <algorithm>
@@ -20,7 +21,7 @@ namespace {
 using namespace splash;
 using Clock = std::chrono::steady_clock;
 using ops::Steering;
-constexpr uint32_t kWidth = 2048, kStacks = 36;
+constexpr uint32_t kStacks = 36;
 struct Shape {
   bool fp32;
   uint32_t rows, count;
@@ -39,8 +40,8 @@ double us(Clock::time_point a, Clock::time_point b) {
   return std::chrono::duration<double, std::micro>(b - a).count();
 }
 
-void run(metal::MetalBackend &backend, Shape s, int block, int pairs) {
-  const size_t elements = s.rows * kWidth;
+void run(metal::MetalBackend &backend, Shape s, int block, int pairs, uint32_t width) {
+  const size_t elements = s.rows * width;
   const size_t bytes = elements * (s.fp32 ? 4 : 2);
   auto allocate = [&](size_t n) {
     return backend.allocateBuffer(n, metal::BufferStorage::Shared, "steer-bench");
@@ -56,15 +57,15 @@ void run(metal::MetalBackend &backend, Shape s, int block, int pairs) {
   }
   std::vector<Steering::Direction> directions;
   for (unsigned i = 0; i < s.count; ++i) {
-    auto d = allocate(2 * kWidth);
+    auto d = allocate(2 * width);
     auto *data = static_cast<uint16_t *>(d.contents());
-    for (unsigned j = 0; j < kWidth; ++j)
-      data[j] = std::bit_cast<uint32_t>((rng() & 1 ? 1.f : -1.f) / std::sqrt(float(kWidth))) >> 16;
+    for (unsigned j = 0; j < width; ++j)
+      data[j] = std::bit_cast<uint32_t>((rng() & 1 ? 1.f : -1.f) / std::sqrt(float(width))) >> 16;
     const bool proj = s.mix == "project" || (s.mix == "mixed" && i % 2 == 0);
     directions.push_back({std::move(d), proj ? .25f : 0.f, proj ? 0.f : .125f});
   }
   metal::CommandGraph empty;
-  Steering::add(empty, x, directions.front().buffer, s.rows, kWidth, 0, 0, s.fp32);
+  Steering::add(empty, x, directions.front().buffer, s.rows, width, 0, 0, s.fp32);
   if (!empty.dispatches().empty()) throw std::runtime_error("zero control dispatched");
   for (int pair = -4; pair < pairs; ++pair) {
     const bool first = (pair + block) % 2 != 0;
@@ -76,9 +77,9 @@ void run(metal::MetalBackend &backend, Shape s, int block, int pairs) {
       const auto begin = Clock::now();
       metal::CommandGraph graph(commands);
       for (unsigned j = 0; j < stacks; ++j) {
-        if (fused) Steering::addSequence(graph, x, directions, s.rows, kWidth, s.fp32);
+        if (fused) Steering::addSequence(graph, x, directions, s.rows, width, s.fp32);
         else for (const auto &op : directions)
-          Steering::add(graph, x, op.buffer, s.rows, kWidth, op.proj, op.add, s.fp32);
+          Steering::add(graph, x, op.buffer, s.rows, width, op.proj, op.add, s.fp32);
       }
       const auto built = Clock::now();
       if (graph.dispatches().size() != commands) throw std::runtime_error("bad dispatch count");
@@ -101,12 +102,12 @@ void run(metal::MetalBackend &backend, Shape s, int block, int pairs) {
       }
       if (!(timing.gpuSeconds > 0) || !std::isfinite(timing.gpuSeconds))
         throw std::runtime_error("GPU timestamps unavailable");
-      std::printf("%d,%d,%d,%s,%u,%s,%u,%s,%u,%u,%.6f,%.6f,%.6f,%.6f,%llu,%ld\n",
+      std::printf("%d,%d,%d,%s,%u,%s,%u,%s,%u,%u,%.6f,%.6f,%.6f,%.6f,%llu,%ld,%u\n",
                   block, pair, position, s.fp32 ? "fp32" : "bf16", s.rows, s.mix.data(), s.count,
                   fused ? "batch" : "seq", stacks, commands, us(begin, built), us(built, submitted),
                   timing.gpuSeconds * 1e6, us(begin, done),
                   static_cast<unsigned long long>(backend.memoryStats().allocatedBytes),
-                  static_cast<long>(NSProcessInfo.processInfo.thermalState));
+                  static_cast<long>(NSProcessInfo.processInfo.thermalState), width);
     }
   }
 }
@@ -115,7 +116,10 @@ void run(metal::MetalBackend &backend, Shape s, int block, int pairs) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
-      if (argc != 4) throw std::invalid_argument("usage: steering-bench METALLIB EVEN_PAIRS BLOCK");
+      if (argc != 4 && argc != 5)
+        throw std::invalid_argument("usage: steering-bench METALLIB EVEN_PAIRS BLOCK [WIDTH]");
+      const uint32_t width = argc == 5 ? number(argv[4], 2, kSteeringColumns) : 2048;
+      if (width % 2) throw std::invalid_argument("WIDTH must be even for packed BF16 inputs");
       const int pairs = number(argv[2], 2, 1000), block = number(argv[3], 0, 999);
       if (pairs % 2) throw std::invalid_argument("pairs must be even");
       metal::MetalBackend backend(argv[1]);
@@ -124,12 +128,13 @@ int main(int argc, char **argv) {
       std::vector<Shape> cases;
       for (bool fp32 : {false, true}) for (unsigned rows : {1u, 16u, 64u, 65u, 512u}) {
         cases.push_back({fp32, rows, 1, "add"}); // A/A: same kernel via two APIs.
-        for (unsigned n : {2u, 3u, 4u, 8u}) for (auto mix : {"add", "mixed", "project"})
-          cases.push_back({fp32, rows, n, mix});
+        for (unsigned n = 2; n <= kSteeringDirections; ++n)
+          for (auto mix : {"add", "mixed", "project"})
+            cases.push_back({fp32, rows, n, mix});
       }
       std::shuffle(cases.begin(), cases.end(), std::mt19937(9001 + block));
-      std::puts("block,pair,pos,dtype,rows,mix,n,arm,stacks,dispatches,build_us,submit_us,gpu_us,wall_us,buffer_bytes,thermal");
-      for (auto s : cases) run(backend, s, block, pairs);
+      std::puts("block,pair,pos,dtype,rows,mix,n,arm,stacks,dispatches,build_us,submit_us,gpu_us,wall_us,buffer_bytes,thermal,width");
+      for (auto s : cases) run(backend, s, block, pairs, width);
       return std::fflush(stdout) || std::ferror(stdout) ? 1 : 0;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "%s\n", e.what());

@@ -3,13 +3,15 @@
 import json
 import re
 import unittest
+from contextlib import redirect_stderr
 from email.message import Message
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
 from jsonschema import Draft202012Validator
 
-from server import http_security, request_fields, server
+from server import http_security, request_fields, serve_options, server
 from server.errors import APIError
 from server.frontend import LiveSteering
 
@@ -113,6 +115,42 @@ class SteeringDocsTests(unittest.TestCase):
         self.assertEqual(live.snapshot(), state)
         self.assertEqual(len(live.replace(good)["active"]), 8)
 
+    def test_zero_control_is_valid_for_generation_but_not_defaults(self):
+        argv = [".", "--model", "owner/model", "--steering-default", "ru:0:1"]
+        args = server.parse_args(argv)
+        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
+            server.parse_args([*argv, "--steering-default", "verbosity:0:-0"])
+        self.assertIn("nonzero", errors.getvalue())
+
+        live = LiveSteering(("ru", "verbosity"), args.steering_default)
+        state = live.snapshot()
+        zero = {"vector": "verbosity", "proj_scale": 0, "add_scale": -0.0}
+        self.assertEqual(
+            request_fields.steering({"steering": zero}, live.preset()),
+            (("verbosity", 0, 0),),
+        )
+        # A nonzero neighbour must not make an inactive item valid.
+        mixed = [*state["active"], zero]
+        body = {"revision": state["revision"], "active": mixed}
+        media = self.route["post"]["requestBody"]["content"]["application/json"]
+        self.assertFalse(self.validator(media).is_valid(body))
+        with self.assertRaises(APIError) as caught:
+            live.replace(body)
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(live.snapshot(), state)
+
+        clear = dict(body, active=[])
+        self.validator(media).validate(clear)
+        cleared = live.replace(clear)
+        self.assertEqual(cleared["active"], [])
+        for method in ("get", "post"):
+            with self.subTest(method=method):
+                response = self.route[method]["responses"]["200"]
+                schema = self.validator(response["content"]["application/json"])
+                schema.validate(state)
+                schema.validate(cleared)
+                self.assertFalse(schema.is_valid(dict(state, active=mixed)))
+
     def test_control_headers_and_authentication(self):
         (header,) = self.route["parameters"]
         self.assertEqual((header["in"], header["name"]), ("header", "X-Splash-Control"))
@@ -174,7 +212,7 @@ class SteeringDocsTests(unittest.TestCase):
     def test_user_guides_post_valid_replacements(self):
         request = self.route["post"]["requestBody"]
         schema = self.validator(request["content"]["application/json"])
-        for guide in ("steering.md", "steering.ru.md"):
+        for guide in ("steering.md", "steering.ru.md", "steering.zh-CN.md"):
             with self.subTest(guide=guide):
                 path = SPEC.with_name(guide)
                 self.assertTrue(path.is_file())
@@ -190,3 +228,86 @@ class SteeringDocsTests(unittest.TestCase):
                 self.assertTrue(any(body["active"] == [] for body in updates))
                 for body in updates:
                     schema.validate(body)
+
+    def test_examples_follow_one_session(self):
+        # Loading the example files must not opt every client into the experiment.
+        guide = SPEC.with_name("steering.md").read_text(encoding="utf-8")
+        (launch,) = (
+            code
+            for code in re.findall(r"^```sh\n(.*?)^```", guide, re.M | re.S)
+            if "./splash serve" in code
+        )
+        self.assertNotIn("--steering-default", launch)
+        examples = [
+            json.loads(body)
+            for body in re.findall(r"^```json\n(.*?)^```", guide, re.M | re.S)
+        ]
+        before, after = [item for item in examples if "loaded" in item]
+        state = self.route["get"]["responses"]["200"]["content"]["application/json"][
+            "example"
+        ]
+        self.assertEqual(before, state)
+        live = LiveSteering(before["loaded"], ())
+        for item in examples:
+            if "steering" in item:
+                for name, _, _ in request_fields.steering(item):
+                    self.assertIn(name, before["loaded"])
+        replace, clear = [
+            json.loads(data)
+            for data in re.findall(r"--data '([^']+)'", guide)
+            if '"revision"' in data
+        ]
+        self.assertEqual(replace["revision"], before["revision"])
+        updated = live.replace(dict(replace, revision=live.snapshot()["revision"]))
+        self.assertEqual(dict(updated, revision=before["revision"] + 1), after)
+        self.assertEqual(clear["revision"], after["revision"])
+        self.assertEqual(
+            live.replace(dict(clear, revision=updated["revision"]))["active"], []
+        )
+
+    def test_readme_compares_the_same_stack_in_each_language(self):
+        root = SPEC.parents[1]
+        reference = None
+        for suffix in ("", ".ru", ".zh-CN"):
+            path = root / f"README{suffix}.md"
+            with self.subTest(page=path.name):
+                self.assertTrue(path.is_file(), path.name)
+                text = path.read_text(encoding="utf-8")
+                snippets = re.findall(r"^```(sh|json)\n(.*?)^```", text, re.M | re.S)
+                if reference is None:
+                    reference = snippets
+                self.assertEqual(snippets, reference)
+                bodies = [json.loads(s) for lang, s in snippets if lang == "json"]
+                self.assertEqual(len(bodies), 2)
+                (stack,) = re.findall(r"--stack '([^']+)'", text)
+                _, preset = serve_options.parse_steering_alias("demo=" + stack)
+                self.assertTrue(preset)
+                self.assertEqual(request_fields.steering(bodies[0], preset), ())
+                self.assertEqual(request_fields.steering(bodies[1]), preset)
+
+    def test_inkling_mask_examples_index_applications(self):
+        # Inkling2LoopLayout repeats only the middle twelve weight layers.
+        visits = list(range(6)) + list(range(6, 18)) * 3 + list(range(18, 24))
+        for suffix in ("", ".ru", ".zh-CN"):
+            path = SPEC.with_name(f"steering-runtime{suffix}.md")
+            with self.subTest(page=path.name):
+                text = path.read_text(encoding="utf-8")
+                examples = re.findall(r"`(\d+) → (\d+)`", text)
+                for bit in (6, 18, 30, 42):
+                    self.assertIn((str(bit), str(visits[bit])), examples)
+
+    def test_examples_are_the_same_in_each_language(self):
+        # A stale shell snippet can select a different vector, not just fail to run.
+        for stem in ("steering", "steering-validation", "steering-runtime", "svec"):
+
+            def blocks(suffix):
+                path = SPEC.with_name(f"{stem}{suffix}.md")
+                self.assertTrue(path.is_file(), path.name)
+                text = path.read_text(encoding="utf-8")
+                return re.findall(r"^```(?:sh|json|text)\n(.*?)^```", text, re.M | re.S)
+
+            for language in (".ru", ".zh-CN"):
+                with self.subTest(stem=stem, language=language):
+                    reference = blocks("")
+                    self.assertTrue(reference)
+                    self.assertEqual(blocks(language), reference)

@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Splash Steering local control",
-    "version": "1.0.0-rc.1",
-    "description": "Splash Steering release candidate. Only the live default changes. Files, names and layer masks are fixed at server startup. Examples are illustrative, not recommended scales."
+    "title": "Splash local steering control",
+    "version": "1.9.3-steering",
+    "description": "Experimental steering control. Only the live default changes. Files, names and layer masks are fixed at server startup. Examples are illustrative, not recommended scales."
   },
   "servers": [{"url": "http://127.0.0.1:8080", "description": "Example: --host 127.0.0.1 --port 8080"}],
   "security": [{}, {"Bearer": []}, {"ApiKey": []}],
@@ -52,8 +52,8 @@
                   "value": {
                     "revision": 42,
                     "active": [
-                      {"vector": "ru", "add_scale": 0.0727},
-                      {"vector": "verbosity", "proj_scale": 0, "add_scale": 0.05}
+                      {"vector": "ru", "add_scale": 0.03635},
+                      {"vector": "verbosity", "proj_scale": 0, "add_scale": 0.025}
                     ]
                   }
                 },
@@ -72,8 +72,8 @@
                   "revision": 43,
                   "loaded": ["ru", "verbosity"],
                   "active": [
-                    {"vector": "ru", "proj_scale": 0.0, "add_scale": 0.0727},
-                    {"vector": "verbosity", "proj_scale": 0.0, "add_scale": 0.05}
+                    {"vector": "ru", "proj_scale": 0.0, "add_scale": 0.03635},
+                    {"vector": "verbosity", "proj_scale": 0.0, "add_scale": 0.025}
                   ]
                 }
               }
@@ -214,6 +214,14 @@
           "add_scale": {"$ref": "#/components/schemas/Scale"}
         }
       },
+      "ActiveOperation": {
+        "$ref": "#/components/schemas/Operation",
+        "description": "Each startup or live default operation needs at least one nonzero scale.",
+        "anyOf": [
+          {"required": ["proj_scale"], "properties": {"proj_scale": {"not": {"const": 0}}}},
+          {"required": ["add_scale"], "properties": {"add_scale": {"not": {"const": 0}}}}
+        ]
+      },
       "Replacement": {
         "type": "object",
         "additionalProperties": false,
@@ -226,14 +234,7 @@
             "uniqueItems": true,
             "x-uniqueBy": "vector",
             "description": "Use [] to turn steering off. Each name must occur in loaded and appear at most once in this list.",
-            "items": {
-              "$ref": "#/components/schemas/Operation",
-              "description": "Send at least one nonzero scale.",
-              "anyOf": [
-                {"required": ["proj_scale"], "properties": {"proj_scale": {"not": {"const": 0}}}},
-                {"required": ["add_scale"], "properties": {"add_scale": {"not": {"const": 0}}}}
-              ]
-            }
+            "items": {"$ref": "#/components/schemas/ActiveOperation"}
           }
         }
       },
@@ -249,9 +250,9 @@
           },
           "active": {
             "type": "array", "maxItems": 8, "uniqueItems": true,
-            "description": "Both scales are returned. CLI startup defaults can include a zero/zero operation; omit it when posting.",
+            "description": "Both scales are returned for each operation. An empty list means no active default.",
             "items": {
-              "$ref": "#/components/schemas/Operation",
+              "$ref": "#/components/schemas/ActiveOperation",
               "required": ["vector", "proj_scale", "add_scale"]
             }
           }

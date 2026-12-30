@@ -1,4 +1,4 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "AwakeClock.hpp"
@@ -6,17 +6,16 @@
 #include "engine/Protocol.hpp"
 #include "engine/RuntimeMetrics.hpp"
 
+#include <array>
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <array>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-
 
 namespace splash::engine {
 

@@ -1,4 +1,4 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #include "AwakeClock.hpp"
 #include "BatchedLanes.hpp"
 #include "ChainRows.hpp"
@@ -9,6 +9,7 @@
 #include "TestChecks.hpp"
 #include "TestKvTier.hpp"
 #include "ane/ProgramInstrumentation.hpp"
+#include "engine/AneFfnModel.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/KvPool.hpp"
 #include "engine/RuntimeResources.hpp"
@@ -612,8 +613,13 @@ struct ImageEncodes final {
   bool encodes = false;
 };
 
-// Captures states at `capturedAt` in buffers reserved before the submission. An image's encode is a command of its own,
-// whose time is reported apart.
+// Encodes the images that a prefill's items reach, as the engine does ahead of it.
+void encodeImages(model::Runtime &executor, std::span<const BatchItem> items) {
+  while (const std::unique_ptr<ModelBatchTicket> unit = executor.encodeImages(items, 250.0, {}))
+    static_cast<void>(unit->wait());
+}
+
+// Captures states at `capturedAt` in buffers reserved before the submission. A chunk's images encode ahead of it.
 ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
                              uint32_t logicalPosition,
                              std::span<const uint32_t> inputTokens,
@@ -626,6 +632,8 @@ ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
                  .decodeStage = DecodeStage::Regular};
   std::unique_ptr<ModelBatchTicket> ticket;
   const uint64_t commands = images ? BackendInstrumentation::submittedCommands(images->backend) : 0;
+  const BatchItem rows{requestId, tokenCount, logicalPosition};
+  encodeImages(executor, {&rows, 1});
   {
     // The items go once the command is submitted, as the engine's do.
     ModelBatchItem item =
@@ -642,10 +650,9 @@ ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
   }
   auto result = ticket->wait();
   if (images) {
-    require(BackendInstrumentation::submittedCommands(images->backend) - commands == (images->encodes ? 2u : 1u) &&
-                (ticket->sample().imageEncodeMilliseconds > 0.0) == images->encodes &&
+    require((BackendInstrumentation::submittedCommands(images->backend) - commands > 1) == images->encodes &&
                 ticket->sample().representative,
-            "a chunk's image encodes did not run as a command of their own ahead of it");
+            "a chunk's images did not encode in commands of their own ahead of it");
   }
   require(result.size() == 1 && result[0].consumedPromptTokens == tokenCount,
           "prefill result mismatch");
@@ -1827,6 +1834,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
       }
       BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, rows}}, .decodeStage = DecodeStage::Regular,
                      .passes = split, .lead = lead};
+      encodeImages(executor, plan.items);
       for (; plan.pass < split; plan = followingPass(plan, executor.commandLimits().layers)) {
         const uint32_t pass = plan.pass;
         std::vector<ModelStepResult> results = executor.submit(plan, std::span(&item, 1), {})->wait();
@@ -3503,6 +3511,7 @@ void requireConcurrentRequestsShareOneEncode(model::Runtime &executor,
     items[lane].inputTokens = request.prompt;
   }
   const uint64_t encodes = executor.telemetry().imageEncodes;
+  encodeImages(executor, plan.items);
   static_cast<void>(executor.prefill(plan, items));
   require(executor.telemetry().imageEncodes == encodes + 1,
           "two requests with the same image encoded it twice");
@@ -3557,7 +3566,7 @@ void requireNonFiniteChunkLeavesItsImageToEncode(model::Runtime &executor,
     prefillChunk(executor, 133, 0, std::span(finite.prompt).first(16), tableB);
     poisonLane(backend, states, pages, 0, tableA);
     BatchPlan plan{.kind = WorkKind::Prefill,
-                   .items = {{132, 48}, {133, 48}},
+                   .items = {{132, 48, 16}, {133, 48, 16}},
                    .decodeStage = DecodeStage::Regular};
     std::array items{
         withRevision({.requestId = 132, .logicalPosition = 16, .tokenCount = 48,
@@ -3567,6 +3576,7 @@ void requireNonFiniteChunkLeavesItsImageToEncode(model::Runtime &executor,
     items[0].inputTokens = std::span(failing.prompt).subspan(16);
     items[1].inputTokens = std::span(finite.prompt).subspan(16);
     const uint64_t encodes = executor.telemetry().imageEncodes;
+    encodeImages(executor, plan.items);
     const std::vector<ModelStepResult> results = executor.prefill(plan, items);
     require(results.size() == 2 && !results[0].failure.empty() && results[1].failure.empty() &&
                 executor.telemetry().imageEncodes == encodes + 1,
@@ -4297,10 +4307,12 @@ void requireCycleEndsWithoutItsMask(model::Runtime &executor, std::span<const ui
   constexpr uint32_t kPromptTokens = 64;
   constexpr std::array<uint64_t, 2> ids{950, 951};
   const std::array pages{pageRange(40, 8), pageRange(48, 8)};
-  std::vector<uint32_t> beside;
+  std::vector<uint32_t> prompt(kPromptTokens), beside;
+  for (uint32_t index = 0; index < kPromptTokens; ++index)
+    prompt[index] = seed[index % seed.size()];
   for (const std::string_view given : {"early", "held", "dropped"}) {
     for (uint32_t lane = 0; lane < 2; ++lane) {
-      EngineRequest request = makeRequest(ids[lane], {seed.begin(), seed.begin() + kPromptTokens}, 64);
+      EngineRequest request = makeRequest(ids[lane], prompt, 64);
       request.flags = RequestIgnoreEndOfSequence;
       if (!lane)
         request.constraint = ConstraintMode::TokenMask;
@@ -7010,10 +7022,22 @@ void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
 }
 
 // Capture only the decode command. Prefill also dispatches steering and must
-// never satisfy this check. Use two distinct FFN-only Qwen4 vectors.
+// never satisfy this check. Within a site preserve request order; between
+// sites the execution order is that of the model, not the file.
 void requireDecodeSteering(model::Runtime &executor, metal::MetalBackend &backend,
-                           const model::SteeringBank &bank, std::span<const uint32_t> chat, bool fp32) {
-  require(chat.size() >= 40 && bank.size() == 2, "decode steering needs a chat and two vectors");
+                           const model::SteeringBank &bank, std::span<const uint32_t> chat, bool fp32,
+                           uint32_t streams) {
+  using enum model::SteeringSite;
+  constexpr std::array sites{Mixer, FfnBranch, Residual};
+  require(chat.size() >= 40 && bank.size() >= 2 && bank.size() <= model::kSvecMaxVectors,
+          "decode steering needs a chat and two to eight vectors");
+  for (uint32_t slot = 0; slot < bank.size(); ++slot) {
+    bool active = false;
+    for (uint32_t layer = 0; layer < bank.layout().layers; ++layer)
+      for (auto site : sites)
+        if (bank.layerBuffer(slot, layer, site)) active = true;
+    require(active, "steering oracle needs a nonempty mask");
+  }
   const std::vector<uint32_t> prompt(chat.end() - 40, chat.end());
   std::array<SteeringSpec, 3> specs{{{0, 1.0F, 0.0F}, {}, {1, 0.0F, 0.125F}}};
   const std::array<std::vector<uint32_t>, 3> pages{{{36, 37}, {38, 39}, {40, 41}}};
@@ -7041,18 +7065,25 @@ void requireDecodeSteering(model::Runtime &executor, metal::MetalBackend &backen
     for (const auto &result : results)
       require(result.failure.empty() && !result.outputTokens.empty(), "steering decode failed");
     std::array<size_t, 3> seen{};
-    std::array<std::vector<std::pair<SteeringOp, uint32_t>>, 3> schedule;
+    struct Scheduled {
+      SteeringOp op;
+      uint32_t layer;
+      model::SteeringSite site;
+    };
+    std::array<std::vector<Scheduled>, 3> schedule;
     for (size_t lane = 0; lane < expected.size(); ++lane)
-      for (uint32_t layer = 0; layer < model::kSvecMaxLayers; ++layer)
-        for (auto op : expected[lane].operations())
-          if (bank.layerBuffer(op.vectorId, layer, false)) schedule[lane].emplace_back(op, layer);
+      for (uint32_t layer = 0; layer < bank.layout().layers; ++layer)
+        for (auto site : sites)
+          for (auto op : expected[lane].operations())
+            if (bank.layerBuffer(op.vectorId, layer, site)) schedule[lane].push_back({op, layer, site});
     for (const auto &command : BackendInstrumentation::takeCapturedCommands(backend)) {
       for (const auto &dispatch : command.dispatches) {
         if (!dispatch.pipelineName.starts_with("steer_")) continue;
         require(dispatch.bytes.size() == 1 && dispatch.buffers.size() >= 2, "invalid steering bindings");
         const auto &payload = dispatch.bytes[0];
         SteeringSequenceParams seq{};
-        if (dispatch.pipelineName == (fp32 ? "steer_f32_sequence" : "steer_bf16_sequence")) {
+        const bool wide = dispatch.pipelineName.starts_with("steer_f32_");
+        if (dispatch.pipelineName == (wide ? "steer_f32_sequence" : "steer_bf16_sequence")) {
           require(payload.sizeBytes == sizeof(seq), "invalid steering sequence payload");
           std::memcpy(&seq, payload.data, sizeof(seq));
           require(seq.count >= 2 && seq.count <= kSteeringDirections && dispatch.buffers.size() == 10,
@@ -7060,8 +7091,8 @@ void requireDecodeSteering(model::Runtime &executor, metal::MetalBackend &backen
           require((seq.streams == 0) == (expected.size() == 1), "wrong steering sequence layout");
         } else if (expected.size() == 1) {
           SteeringParams p{};
-          require(dispatch.pipelineName == (fp32 ? "steer_f32_rows" : "steer_bf16_rows") && payload.sizeBytes == sizeof(p),
-                  "expected whole-batch FFN steering");
+          require(dispatch.pipelineName == (wide ? "steer_f32_rows" : "steer_bf16_rows") && payload.sizeBytes == sizeof(p),
+                  "expected whole-batch steering");
           std::memcpy(&p, payload.data, sizeof(p));
           seq.count = 1;
           seq.hidden = p.hidden;
@@ -7069,12 +7100,14 @@ void requireDecodeSteering(model::Runtime &executor, metal::MetalBackend &backen
           seq.add[0] = p.add_scale;
         } else {
           SteeringLaneParams p{};
-          require(dispatch.pipelineName == (fp32 ? "steer_f32_lane_rows" : "steer_bf16_lane_rows") && payload.sizeBytes == sizeof(p),
+          require(dispatch.pipelineName == (wide ? "steer_f32_lane_rows" : "steer_bf16_lane_rows") &&
+                      payload.sizeBytes == sizeof(p),
                   "mixed decode must steer individual lanes");
           std::memcpy(&p, payload.data, sizeof(p));
           seq.count = 1;
           seq.hidden = p.hidden;
           seq.lane = p.lane;
+          seq.streams = p.streams;
           seq.proj[0] = p.proj_scale;
           seq.add[0] = p.add_scale;
         }
@@ -7082,15 +7115,21 @@ void requireDecodeSteering(model::Runtime &executor, metal::MetalBackend &backen
         require(lane < expected.size() && expected[lane].active(), "steered an inactive decode lane");
         const auto &ordered = schedule[lane];
         require(seen[lane] + seq.count <= ordered.size(), "extra steering dispatch");
-        const auto layer = ordered[seen[lane]].second;
+        const auto &next = ordered[seen[lane]];
+        require(wide == (fp32 && next.site == Residual), "wrong steering precision");
+        require(seq.hidden == bank.layout().hiddenSize &&
+                    (expected.size() == 1 || seq.streams == (next.site == Residual ? streams : 1)),
+                "wrong steering row shape");
         for (uint32_t i = 0; i < seq.count; ++i) {
-          const auto [spec, current] = ordered[seen[lane]++];
+          const auto [spec, layer, site] = ordered[seen[lane]++];
           require(seq.proj[i] == spec.projScale && seq.add[i] == spec.addScale, "wrong decode steering scales");
-          require(current == layer && bank.layerBuffer(spec.vectorId, layer, false).sameView(dispatch.buffers[i + 1].buffer),
-                  "wrong steering layer or order");
+          require(layer == next.layer && site == next.site &&
+                      bank.layerBuffer(spec.vectorId, layer, site).sameView(dispatch.buffers[i + 1].buffer),
+                  "wrong steering site, layer or order");
         }
-        require(seq.hidden > kSteeringColumns || seen[lane] == ordered.size() || ordered[seen[lane]].second != layer,
-                "directions on one layer should share a dispatch");
+        require(seq.hidden > kSteeringColumns || seen[lane] == ordered.size() ||
+                    ordered[seen[lane]].layer != next.layer || ordered[seen[lane]].site != next.site,
+                "directions on one site and layer should share a dispatch");
       }
     }
     for (size_t lane = 0; lane < expected.size(); ++lane)
@@ -7103,7 +7142,19 @@ void requireDecodeSteering(model::Runtime &executor, metal::MetalBackend &backen
   specs[0].append({1, 0.0F, 0.0727F});
   run({0}, 630);
   run({2, 0, 1}, 640);
-  std::cout << "Verified ordered steering in whole and mixed decode lanes\n";
+  // Keep the original mixed projection/addition cases. Exercise every supplied
+  // slot together in both orders, with coefficients tied to the slot.
+  for (bool reverse : {false, true}) {
+    specs[0] = {};
+    for (size_t i = 0; i < bank.size(); ++i) {
+      const auto slot = static_cast<int32_t>(reverse ? bank.size() - i - 1 : i);
+      specs[0].append({slot, 0.0F, (slot % 2 ? -1.0F : 1.0F) / 64.0F});
+    }
+    run({0}, reverse ? 670 : 650);
+    run({1, 0, 2}, reverse ? 680 : 660);
+  }
+  std::cout << "Verified ordered steering in whole and mixed decode lanes: " << bank.size()
+            << " vectors, forward and reverse\n";
 }
 
 // The runtime's step scratch given back and taken again while it holds no
@@ -7166,18 +7217,21 @@ int main(int argc, char **argv) {
     // --ple-memory and --expert-memory stream the PLE table and the routed experts (tools/LoadOptions.hpp), whose
     // TOKENS line equals the resident ones'.
     model::ModelLoadOptions loadOptions;
+    std::vector<std::string> paths;
     if (argc < 3)
       fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] "
            "[--cached-states int8|exact] "
            "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
            "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
            "[--spill-buffers 1|2] [--images-only | --warmup-eos-only | --prefill-groups-only | --spill-only | "
-           "--siblings-only | --thinking-only | --steering-only FFN_VEC_1 FFN_VEC_2]");
+           "--siblings-only | --thinking-only | --steering-only VEC_1 VEC_2 [VEC_3 ... VEC_8]]");
     for (int i = 3; i < argc; ++i) {
       const std::string_view option(argv[i]);
-      if (option == "--steering-only" && i + 2 < argc && loadOptions.steeringVecPaths.empty()) {
-        loadOptions.steeringVecPaths.emplace_back(argv[++i]);
-        loadOptions.steeringVecPaths.emplace_back(argv[++i]);
+      if (option == "--steering-only" && paths.empty()) {
+        while (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--"))
+          paths.emplace_back(argv[++i]);
+        if (paths.size() < 2 || paths.size() > model::kSvecMaxVectors)
+          fail("--steering-only takes two to eight vectors");
       } else if (option == "--images-only") imagesOnly = true;
       else if (option == "--warmup-eos-only") warmupEosOnly = true;
       else if (option == "--prefill-groups-only") prefillGroupsOnly = true;
@@ -7240,7 +7294,7 @@ int main(int argc, char **argv) {
         lanes = static_cast<uint32_t>(parsed);
       } else fail("unknown model-runtime-oracle option");
     }
-    const bool steeringOnly = !loadOptions.steeringVecPaths.empty();
+    const bool steeringOnly = !paths.empty();
     if (steeringOnly && (imagesOnly || warmupEosOnly || prefillGroupsOnly || spillOnly || siblingsOnly || thinkingOnly))
       fail("--steering-only cannot be combined with another scope");
     metal::MetalBackend backend(argv[1]);
@@ -7253,13 +7307,21 @@ int main(int argc, char **argv) {
     const std::filesystem::path modelRoot(argv[2]);
     const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
     if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format)) fail(*refusal);
+    if (steeringOnly && !std::holds_alternative<model::Qwen4ExpLayout>(descriptor.target))
+      fail("--steering-only requires a Qwen4 hyper-connection target");
     targetTokens = &oracleTokens(descriptor);
     imagePatchPixels = descriptor.capabilities.imagePatchPixels;
     targetPaddingRows =
         std::visit([](const auto &layout) { return layout.vocabularySize - layout.tokens(); }, descriptor.target);
-    // Production guards host headroom at every Metal operation of a load; without that guard the weights must fit in
-    // reclaimable memory first.
+    // Size only the weights still to load. After the guarded bank opens, its buffers have already
+    // reduced the reclaimable memory the oracle waits for below.
     const uint64_t weightBytes = tools::weightBytes(modelRoot, descriptor, loadOptions);
+    if (steeringOnly) {
+      const auto budget = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, 0,
+                                                               device.physicalMemoryBytes);
+      loadOptions.steeringBank =
+          tools::openSteeringBank(backend, paths, descriptor.steeringLayout(), budget, weightBytes);
+    }
     const auto memoryDeadline = AwakeClock::now() + supervision::kStartRetryWindow;
     bool reportedMemoryWait = false;
     while (true) {
@@ -7280,6 +7342,7 @@ int main(int argc, char **argv) {
     loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
     model::LoadedModel model =
         model::loadModel(backend, modelRoot, descriptor, loadOptions);
+    if (steeringOnly) backend.setOperationGuard({});
     if (loadOptions.streamedTableBytes)
       std::cout << "ple_memory=" << (model.streamedTable() ? "streamed" : "ignored") << '\n';
     ops::ExecutionPlans operators(backend.capabilities(), descriptor.activations(ops::Int8Activations::On));
@@ -7486,7 +7549,8 @@ int main(int argc, char **argv) {
     if (steeringOnly) {
       require(model.steeringBank != nullptr, "steering vectors not loaded");
       requireDecodeSteering(executor, backend, *model.steeringBank, targetTokens->samplingSeed,
-                            operators.hyperStreamElement() == ops::FloatOutput::Float32);
+                            operators.hyperStreamElement() == ops::FloatOutput::Float32,
+                            std::get<model::Qwen4ExpLayout>(descriptor.target).hyperConnections);
       std::cout << "PASS model-runtime-oracle scope=steering-only model=" << model.name() << '\n';
       return 0;
     }
@@ -8485,6 +8549,11 @@ int main(int argc, char **argv) {
     productionPrompt.push_back(
         productionSeedTokens[productionPrefix.size() %
                              productionSeedTokens.size()]);
+    const auto productionRequest = [&](uint64_t id) {
+      EngineRequest request = makeRequest(id, productionPrompt, 16);
+      request.flags = RequestIgnoreEndOfSequence;
+      return request;
+    };
     beginCold(executor, makeRequest(70, productionPrefix, 16), 0);
     const std::vector<uint32_t> productionPages{48, 49, 50, 51};
     prefillChunk(executor, 70, 0, productionPrefix, productionPages);
@@ -8622,8 +8691,7 @@ int main(int argc, char **argv) {
         std::vector<uint32_t>{48, 49, 50, 51, 74},
         std::vector<uint32_t>{48, 49, 50, 51, 75}};
     for (uint32_t lane = 0; lane < productionB4Ids.size(); ++lane) {
-      beginCold(executor,
-          makeRequest(productionB4Ids[lane], productionPrompt, 16), lane);
+      beginCold(executor, productionRequest(productionB4Ids[lane]), lane);
       restoreActivePrefix(executor, productionB4Ids[lane],
                           productionPrompt.size(), productionPrefix.size(),
                           productionSnapshot);
@@ -8706,9 +8774,8 @@ int main(int argc, char **argv) {
         std::vector<uint32_t>{48, 49, 50, 51, 76},
         std::vector<uint32_t>{48, 49, 50, 51, 77}};
     for (uint32_t lane = 0; lane < productionB2Ids.size(); ++lane) {
-      beginCold(executor,
-          makeRequest(productionB2Ids[lane], productionPrompt, 16),
-          productionB2StateLanes[lane]);
+      beginCold(executor, productionRequest(productionB2Ids[lane]),
+                productionB2StateLanes[lane]);
       restoreActivePrefix(executor, productionB2Ids[lane],
                           productionPrompt.size(), productionPrefix.size(),
                           productionSnapshot);
@@ -8782,7 +8849,7 @@ int main(int argc, char **argv) {
     for (uint64_t id : productionB2Ids)
       executor.end(id);
 
-    beginCold(executor, makeRequest(75, productionPrompt, 16), 0);
+    beginCold(executor, productionRequest(75), 0);
     const std::vector<uint32_t> productionB1Pages{48, 49, 50, 51, 78};
     restoreActivePrefix(executor, 75, productionPrompt.size(),
                         productionPrefix.size(), productionSnapshot);

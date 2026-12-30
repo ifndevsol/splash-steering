@@ -1,8 +1,18 @@
-# Contributing
+<!-- Modified by ifndevsol for Splash Steering. See NOTICE. -->
+# Contributing to Splash Steering
 
-Issues are welcome here: bugs, model requests, and questions about running
-Splash on your machine. Include the Splash version, the Mac and macOS version,
-and the model you were serving.
+Use [this fork's issues](https://github.com/ifndevsol/splash-steering/issues)
+for steering, not the upstream tracker. Include the commit (`git rev-parse HEAD`),
+Mac, macOS and Xcode versions. For a model issue include the checkpoint,
+format, site, layer range, order and scales. Give a minimal public prompt and
+an explicit `{"steering":{}}` control. Do not attach private prompts, credentials,
+cache files, weights or vectors. See [Security](SECURITY.md) for sensitive reports.
+
+For steering changes, start with the [no-weight checks](docs/steering-validation.md#start-without-weights).
+A new adapter needs tests for active and inactive lanes, including the final
+prefill rows. A faster kernel needs a numerical reference and paired timings.
+Keep the [three user guides](docs/README.md) in sync and document the limits of
+any measurements. Distinguish kernel latency from end-to-end throughput.
 
 Pull requests are reviewed and merged in this repository. Open them against
 `main`; for a larger change, open an issue first so we can agree on the
@@ -29,11 +39,12 @@ code? Start with [the tour](docs/tour.md).
   installer and the app) reaches the engine through the wire protocol alone.
   The engine (`runtime/engine/`: requests, scheduling, memory, cache) uses the
   model through its interface headers alone, except engine assembly
-  (`Bootstrap`, `NativeArguments`, `RuntimeResources`, `StreamedMemoryPlan`),
-  the one part that builds the concrete model. The model (`runtime/model/`:
-  architectures, formats, weights and the runtime that encodes commands), ops
-  (`runtime/ops/`: operators and their kernel selection), and kernels
-  (`runtime/metal/`, `*.metal`: Metal shaders and their ABI) follow.
+  (`AneFfnModel`, `Bootstrap`, `DiskTier`, `NativeArguments`,
+  `RuntimeResources`, `StreamedMemoryPlan`), the one part that builds the
+  concrete model. The model (`runtime/model/`: architectures, formats, weights
+  and the runtime that encodes commands), ops (`runtime/ops/`: operators and
+  their kernel selection), and kernels (`runtime/metal/`, `*.metal`: Metal
+  shaders and their ABI) follow.
 - `make architecture-check` enforces these; its exception lists only shrink.
 - What one threadgroup of a dispatch hands to another goes through
   `coherent(device)` pointers on both sides, between the fences of

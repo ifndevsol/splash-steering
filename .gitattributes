@@ -1,9 +1,3 @@
-/dev/tests export-ignore
-/dev/benchmarks export-ignore
-/dev/requirements.txt export-ignore
-/dev/ruff.toml export-ignore
-/.github export-ignore
-/.gitignore export-ignore
-/.gitattributes export-ignore
+# Modified by ifndevsol: include the tests and benchmark inputs in source archives.
 *.patch -whitespace
 *.pdf binary

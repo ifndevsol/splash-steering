@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "model/MuseGlimmerTarget.hpp"
 
 #include "ops/AneFfn.hpp"
@@ -17,7 +18,7 @@ MuseGlimmerTarget::MuseGlimmerTarget(const MuseGlimmerWeights &weights, const Qw
                 "the layout states the attention its target's layers run");
   requireLayers(weights.layers.size(), weights.layers.size());
   requireSharedAttention();
-  requireDraftRows(false, false);
+  requireDraftRows(DraftReads::LayerOutputs, false);
 }
 
 std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGraph &graph,
@@ -62,29 +63,49 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
                                             b.normalized, width, step.rows, b.linearScratch,
                                             linear.plan(layer.mixer.inputProjection, step.rows).input());
   addPrefillMixer(step, layer.mixer, *normalized, BlockOutput{sublayerOutput, {}});
+  addSteering(step, index, SteeringSite::Mixer, sublayerOutput, ops::FloatOutput::BFloat16);
   const metal::MetalBuffer output = addReadResidual(step, stream, b.hidden[1]);
   const ops::PreparedInput ffnInput = ops::Normalization::addRmsResidualRms(
       step.graph, sublayerOutput, layer.attentionPostNorm, output, layer.ffnNorm, b.normalized, width,
       step.outputRows(), b.linearScratch, denseFfnInput(step, layer.ffn.projections()));
   ops::PostNorm ffnPostNorm{layer.ffnPostNorm, sublayerOutput};
-  if (index + 1 < geometry_.layers)
-    ffnPostNorm.next = ops::NextNorm{
-        weights_.layers[index + 1].inputNorm, b.normalized, b.linearScratch,
-        step.decode ? linear.plan(weights_.layers[index + 1].mixer.inputProjection, step.rows).input()
-                    : ops::LinearInput::Plain};
-  else if (step.decode)
-    ffnPostNorm.next = ops::NextNorm{weights_.finalNorm, step.decode->finalHidden, b.linearScratch,
-                                     linear.plan(vocabularyProjection(), step.rows).input()};
+  if (!step.steering.active(SteeringSite::Residual, index)) ffnPostNorm.next = nextNorm(step, index);
   step.normalized = addPrefillPostNormedFfn(step, index, layer.ffn.projections(), ffnInput, output, ffnPostNorm);
+}
+
+std::optional<ops::NextNorm> MuseGlimmerTarget::nextNorm(const PrefillStep &step, uint32_t index) const {
+  const auto &b = step.buffers;
+  if (index + 1 < geometry_.layers) {
+    const auto &next = weights_.layers[index + 1];
+    const auto input = step.decode ? linear(step).plan(next.mixer.inputProjection, step.rows).input()
+                                   : ops::LinearInput::Plain;
+    return ops::NextNorm{next.inputNorm, b.normalized, b.linearScratch, input};
+  }
+  if (step.decode)
+    return ops::NextNorm{weights_.finalNorm, step.decode->finalHidden, b.linearScratch,
+                         linear(step).plan(vocabularyProjection(), step.rows).input()};
+  return std::nullopt;
 }
 
 void MuseGlimmerTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
+  if (step.steering.active(SteeringSite::Residual, index)) {
+    // The usual fused post norm would prepare the next input from the old stream.
+    // A split FFN joins here and leaves that input to the next layer as usual.
+    const auto &output = b.hidden[step.readRows.empty() ? 0 : 1];
+    addSteering(step, index, SteeringSite::Residual, output, geometry_.residualElement());
+    if (!step.splitsFfn()) {
+      if (const auto next = nextNorm(step, index))
+        step.normalized = ops::Normalization::addRms(step.graph, {output, geometry_.residualElement()}, next->weights,
+                                                      next->output, geometry_.hiddenSize, step.outputRows(),
+                                                      next->scratch, next->layout);
+    }
+  }
   addReadRows(step, b.hidden[1], b.hidden[0]);
   addDraftCapture(step, index, b.hidden[0]);
 }
 
-// A decode step's last layer wrote its final norm with its FFN's post norm.
+// A decode step's last layer has prepared the input of the head.
 metal::MetalBuffer MuseGlimmerTarget::addPrefillEnd(PrefillStep &step) const {
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const std::optional<ops::PreparedInput> finalNorm = std::exchange(step.normalized, std::nullopt);

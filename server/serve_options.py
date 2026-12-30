@@ -1,4 +1,4 @@
-# Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+# Modified for activation steering. See NOTICE.
 """Options that `splash serve` and the server share. Standard library only: the launcher
 parses them before .venv exists."""
 
@@ -10,6 +10,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+from install import paths
 
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
@@ -31,6 +33,8 @@ DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
+# Each request has a thread from the start, and a Mac of 16 GB gives a process 4,096.
+MAX_QUEUE_SIZE = 3000
 # Both must equal the engine's own values.
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 64
@@ -269,11 +273,11 @@ def _whole(value, least, most, wanted):
 
 
 def parse_queue_size(value):
-    """'auto' (None), or a positive number of requests."""
+    """'auto' (None), or a number of requests up to MAX_QUEUE_SIZE."""
     if value.strip().lower() == "auto":
         return None
-    wanted = "must be 'auto' or a positive number of requests such as 32"
-    return _whole(value, 1, math.inf, wanted)
+    wanted = f"must be 'auto' or a number of requests from 1 to {MAX_QUEUE_SIZE}"
+    return _whole(value, 1, MAX_QUEUE_SIZE, wanted)
 
 
 def queue_size(args):
@@ -332,26 +336,28 @@ def parse_served_model_name(value):
 
 
 def parse_steering_alias(value):
-    """A --steering-alias ALIAS=VECTOR[:PROJ[:ADD]] as (alias, (vector, proj, add))."""
+    """Parse an alias and its ordered list of VECTOR[:PROJ[:ADD]] operations."""
     alias, separator, spec = value.partition("=")
     if not separator or not alias or not spec:
         raise argparse.ArgumentTypeError(
             "must be ALIAS=VECTOR[:PROJ_SCALE[:ADD_SCALE]]"
         )
     parse_served_model_name(alias)
+    if spec.count(",") >= 8:
+        raise argparse.ArgumentTypeError("too many steering vectors")
+    ops = [parse_steering_default(part) for part in spec.split(",")]
+    try:
+        return alias, request_fields.steering_stack(ops)
+    except APIError as exc:
+        raise argparse.ArgumentTypeError(exc.message) from None
+
+
+def parse_steering_default(spec):
     if "," in spec:
-        if spec.count(",") >= 8:
-            raise argparse.ArgumentTypeError("too many steering vectors")
-        ops = [parse_steering_alias(alias + "=" + part)[1] for part in spec.split(",")]
-        try:
-            return alias, request_fields.steering_stack(ops)
-        except APIError as exc:
-            raise argparse.ArgumentTypeError(exc.message) from None
+        raise argparse.ArgumentTypeError("repeat --steering-default for each direction")
     parts = spec.split(":")
     if len(parts) > 3 or not parts[0]:
-        raise argparse.ArgumentTypeError(
-            "must be ALIAS=VECTOR[:PROJ_SCALE[:ADD_SCALE]]"
-        )
+        raise argparse.ArgumentTypeError("must be VECTOR[:PROJ_SCALE[:ADD_SCALE]]")
     fields = {"vector": parts[0]}
     for key, raw in zip(("proj_scale", "add_scale"), parts[1:]):
         if not raw:
@@ -366,29 +372,14 @@ def parse_steering_alias(value):
             ) from None
         fields[key] = value
     try:
-        return alias, request_fields.steering({"steering": fields})
+        return request_fields.steering_operation(fields)
     except APIError as exc:
         raise argparse.ArgumentTypeError(exc.message) from None
 
 
-def parse_steering_default(value):
-    if "," in value:
-        raise argparse.ArgumentTypeError("repeat --steering-default for each direction")
-    return parse_steering_alias("default=" + value)[1]
-
-
 def _steering_alias_text(entry):
-    alias, (vector, proj, add) = entry
-    if vector.startswith("\x1e"):
-        import struct
-
-        parts = []
-        for record in vector[3:].split("\x1e"):
-            name, bits = record.split("\x1f")
-            p, a = struct.unpack(">ff", bytes.fromhex(bits))
-            parts.append(f"{name}:{p}:{a}")
-        return alias + "=" + ",".join(parts)
-    return f"{alias}={vector}:{proj}:{add}"
+    alias, preset = entry
+    return alias + "=" + ",".join(f"{name}:{proj}:{add}" for name, proj, add in preset)
 
 
 def parse_host(value):
@@ -630,10 +621,12 @@ SERVE_OPTIONS = (
             "rest from the SSD; off loads the whole table, 28.8 GB of "
             "Flash-Next's IQ4_NL GGUF, 11.5 GB of Qwen4-35B-A3B's "
             "(default: auto, a cache of at most the "
-            "rows of a 128K-token prompt, less where memory is short)",
+            "rows of a 128K-token prompt, less where memory is short); the same "
+            "for Mistral 5 Nano's token table, which auto loads where the "
+            "experts load and memory is left",
         ),
         engine=EngineArgument("--ple-memory"),
-        needs="ple_table",
+        needs="streamed_table",
     ),
     ServeOption(
         "--ple-file-cache",
@@ -653,7 +646,7 @@ SERVE_OPTIONS = (
             "pressure (default: auto)",
         ),
         engine=EngineArgument("--ple-file-cache"),
-        needs="ple_table",
+        needs="streamed_table",
     ),
     ServeOption(
         "--expert-memory",
@@ -699,7 +692,7 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
             "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
-            "1200M; never below its floor (default: auto, the memory the plan "
+            "1200M; one below its floor is refused (default: auto, the memory the plan "
             "sets aside to read their history)",
         ),
         engine=EngineArgument("--sparse-kv-memory"),
@@ -801,9 +794,9 @@ SERVE_OPTIONS = (
             type=parse_max_cache_disk_writes,
             default=0,
             metavar="SIZE",
-            help="the most the SSD cache writes a day, e.g. 200G; once it is "
-            "spent the cache keeps to memory until it refills (default: 0, no "
-            "limit)",
+            help="the most the SSD cache writes a day on average, e.g. 200G; "
+            "once it is spent the cache keeps to memory until it refills "
+            "(default: 0, no limit)",
         ),
         engine=EngineArgument("--max-cache-disk-writes"),
     ),
@@ -827,9 +820,11 @@ SERVE_OPTIONS = (
         dict(
             action="store_true",
             default=False,
-            help="keep the SSD cache across restarts",
+            help="keep the SSD cache across restarts, encrypted",
         ),
-        engine=EngineArgument("--persistent-cache", text=_spelled("on")),
+        engine=EngineArgument(
+            "--persistent-cache", text=lambda _kept: str(paths.THINKING_KEY)
+        ),
     ),
     ServeOption(
         "--cache-dir",
@@ -878,8 +873,8 @@ SERVE_OPTIONS = (
             "none (repeatable): "
             + ", ".join(SAMPLING_FIELDS)
             + " (default: the served family's published sampling for "
-            "temperature, top_p and top_k, else the value that leaves the "
-            "logits unchanged)",
+            "temperature, top_p, top_k and min_p, else the value that leaves "
+            "the logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
     ),
@@ -893,7 +888,7 @@ SERVE_OPTIONS = (
             "the request asks: "
             + ", ".join(REASONING_EFFORTS[:-1])
             + f" or {REASONING_EFFORTS[-1]}; none (or off) turns thinking off "
-            "(default: SPLASH_REASONING_EFFORT, else each request's own)",
+            "where the model can (default: SPLASH_REASONING_EFFORT, else each request's own)",
         ),
         environment="SPLASH_REASONING_EFFORT",
         needs="reasoning_switch",
@@ -1033,7 +1028,8 @@ SERVE_OPTIONS = (
             default=None,
             metavar="REQUESTS",
             help="requests admitted at once, running or waiting, at least "
-            "--max-concurrent-requests; more get 503 (default: auto, twice "
+            f"--max-concurrent-requests and at most {MAX_QUEUE_SIZE}; more get "
+            "503 (default: auto, twice "
             f"--max-concurrent-requests and at least {DEFAULT_QUEUE_SIZE})",
         ),
     ),
@@ -1140,7 +1136,7 @@ SERVE_OPTIONS = (
             "weights in groups of 64 and GGUF Q8_0, Q5_K, Q4_K and most IQ2 "
             "to IQ4 ones (int8-activation prefill), Muse Glimmer decode, on an "
             "M5 rotated PQ2_0 decode, and attention over the INT8 KV cache (but "
-            "Muse Glimmer's); there it "
+            "Muse Glimmer's and Mistral 5's); there it "
             "also holds the residual streams of Qwen4 and Qwen3.8-Flash-Next "
             "in bf16, not fp32; bf16 does neither, for evaluations and bf16 parity "
             "(default: bf16 for Inkling-2, auto for every other model)",
@@ -1204,7 +1200,7 @@ SERVE_OPTIONS = (
             type=str,
             default=[],
             metavar="PATH",
-            help="load a Qwen4 SVEC0001 file (repeat for up to 8 distinct names); "
+            help="load a target-compatible SVEC file (repeat for up to 8 distinct names); "
             "loading does not activate it. See /v1/steering for local control",
         ),
         engine=EngineArgument("--steering-vec"),
@@ -1216,8 +1212,8 @@ SERVE_OPTIONS = (
             action="append",
             type=parse_steering_default,
             default=[],
-            metavar="VEC[:PROJ[:ADD]]",
-            help="set an ordered default using the name inside a loaded file "
+            metavar="VEC:PROJ[:ADD]",
+            help="set a nonzero default using the name inside a loaded file "
             "(e.g. ru:0:0.1 for addition); repeat in order, no alias needed",
         ),
         text=lambda item: ":".join(map(str, item)),
@@ -1254,6 +1250,8 @@ def add_serve_arguments(parser, groups=None):
 
 
 def check_serve_arguments(parser, args):
+    if any(not (p or a) for _, p, a in args.steering_default):
+        parser.error("--steering-default needs at least one nonzero scale")
     names = set(args.served_model_name)
     for alias, _ in args.steering_alias:
         if alias in names or alias == getattr(args, "model", None):

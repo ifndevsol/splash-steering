@@ -1,15 +1,12 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #include "engine/NativeRuntime.hpp"
 #include "AwakeClock.hpp"
 #include "StderrLine.hpp"
 #include "metal/MetalBackend.hpp"
 
-
 #include <algorithm>
 #include <bit>
-#include <charconv>
 #include <chrono>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -18,34 +15,6 @@
 #include <vector>
 
 namespace splash::engine {
-
-// Wire v1: RS '1', then RS name US and two big-endian float bit patterns
-// in hex. Separators cannot occur in printable SVEC names. No locale parsing.
-template <class Accept>
-static bool readSteering(std::string_view text, float proj, float add, Accept accept) {
-  if (!text.starts_with('\x1e'))
-    return text.empty() ? proj == 0 && add == 0 : accept(text, proj, add);
-  if (!text.starts_with("\x1e" "1\x1e") || proj != 0 || add != 0) return false;
-  text.remove_prefix(3);
-  const auto scale = [](std::string_view field, float &value) {
-    uint32_t bits = 0;
-    const auto end = field.data() + field.size();
-    auto result = std::from_chars(field.data(), end, bits, 16);
-    value = std::bit_cast<float>(bits);
-    return result.ec == std::errc{} && result.ptr == end && std::isfinite(value);
-  };
-  for (unsigned count = 1; count <= 8; ++count) {
-    const auto sep = text.find('\x1f');
-    if (!sep || sep > 63 || text.size() < sep + 17 ||
-        !scale(text.substr(sep + 1, 8), proj) || !scale(text.substr(sep + 9, 8), add) ||
-        !accept(text.substr(0, sep), proj, add)) return false;
-    text.remove_prefix(sep + 17);
-    if (text.empty()) return count >= 2;
-    if (text.front() != '\x1e') return false;
-    text.remove_prefix(1);
-  }
-  return false;
-}
 
 uint64_t systemUnixMicros() noexcept {
   const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -267,18 +236,15 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
     uint32_t seen = 0;
-    const auto resolve = [&](std::string_view name, float proj, float add) {
-      const auto id = config_.findSteeringVector ? config_.findSteeringVector(name) : -1;
-      if (id < 0 || id >= 8 || (seen & (1u << id)) || !config_.steeringKey ||
-          !std::isfinite(proj) || !std::isfinite(add)) return false;
+    for (const auto &op : request.steering) {
+      const auto id = config_.findSteeringVector ? config_.findSteeringVector(op.name) : -1;
+      if (id < 0 || static_cast<uint32_t>(id) >= SteeringSpec::kCapacity ||
+          (seen & (1u << id)) || !config_.steeringKey) {
+        requestError(request.requestId, "invalid_request", "invalid, duplicate or unknown steering vector");
+        return true;
+      }
       seen |= 1u << id;
-      engineRequest.steering.append({id, proj, add});
-      return true;
-    };
-    if (!readSteering(request.steeringVectorName, request.steeringProjScale,
-                      request.steeringAddScale, resolve)) {
-      requestError(request.requestId, "invalid_request", "invalid, duplicate or unknown steering vector");
-      return true;
+      engineRequest.steering.append({id, op.projScale, op.addScale});
     }
     // Preserve single-vector keys. Ordered transforms need order-sensitive salts.
     uint64_t lo = 0, hi = 0;

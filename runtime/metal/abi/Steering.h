@@ -1,4 +1,4 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // Parameter layout shared by host steering dispatch and steering.metal.
@@ -8,7 +8,7 @@
 #include <stdint.h>
 #endif
 
-// Applies additive and/or orthonormal projection steering to `rows` bf16 rows
+// Applies additive and/or projection steering to `rows` bf16 or fp32 rows
 // of `hidden` values in place (ops::Steering).
 struct SteeringParams {
   uint32_t rows;
@@ -34,7 +34,27 @@ struct SteeringLaneParams {
 static_assert(sizeof(SteeringLaneParams) == 28,
               "Steering lane parameters are 28 bytes on both sides");
 
-enum : uint32_t { kSteeringDirections = 8, kSteeringColumns = 4096 };
+#define STEERING_CONSTANT_WIDTH 0
+
+enum : uint32_t {
+  kSteeringDirections = 8,
+  kSteeringColumns = 8192,
+  kSteeringSimd = 32,
+  kSteeringNarrow = 128,
+  kSteeringWide = 512,
+};
+
+// Small grids use more physical SIMD groups per row. The logical
+// reduction is always kSteeringWide, independent of how rows are batched.
+inline constexpr uint32_t steering_threads(uint32_t groups) {
+  return groups <= 64 ? kSteeringWide : kSteeringNarrow;
+}
+
+struct SteeringResidualParams {
+  uint64_t active;
+  uint32_t rows, hidden, join, last;
+};
+static_assert(sizeof(SteeringResidualParams) == 24);
 
 struct SteeringSequenceParams {
   uint32_t rows, hidden, count;

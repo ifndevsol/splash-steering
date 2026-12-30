@@ -1,4 +1,3 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 // Per-kernel GPU time of the production executor: each dispatch of a prefill command and of the decode cycles of one to
 // N lanes, replayed as a command of its own, beside the fused time of the same work.
 //
@@ -11,10 +10,7 @@
 // --answer-tokens N, --thinking-budget N, --temperature T, --seed S    of every request
 // --kv-format, --state-format, --activations, --weights, --expert-memory, --ple-memory,
 // --ple-file-cache          as splash serve takes them
-// --max-memory SIZE, --max-context N   match the serving memory plan (integer bytes or K/M/G)
 // --attribute off           the fused times alone
-// --host-log FILE           CPU and GPU timestamps of timed host steps, in uptime seconds (B2 and up to FILE.Bn)
-// --cycle-log FILE          timed cycles in order as CSV (B2 and up to FILE.Bn); no replay or refill
 // --dispatch-list FILE      the attributed dispatches in order (index, pipeline, GPU microseconds), Bn's to FILE.Bn
 // --census on               each pipeline's dispatches of --census-cycles N captured cycles as one command, back to
 //                           back; it writes the lanes' states again, so give it one width a run
@@ -173,7 +169,9 @@ void printCensus(metal::MetalBackend &backend, const std::string &title,
       all.insert(all.end(), command.dispatches.begin(), command.dispatches.end());
     dispatches = all.size();
     std::map<std::string, std::vector<metal::ComputeDispatch>> byPipeline;
-    for (const metal::ComputeDispatch &dispatch : all) byPipeline[dispatch.pipelineName].push_back(dispatch);
+    // Without the passes between them, those that ran beside another kind's wait for each other as the rest do.
+    for (const metal::ComputeDispatch &dispatch : all)
+      byPipeline[dispatch.pipelineName].emplace_back(dispatch).beside = false;
     double sum = 0.0;
     for (const auto &[name, own] : byPipeline) {
       Line &line = lines[name];
@@ -400,7 +398,7 @@ void profileImages(metal::MetalBackend &backend,
         metal::BufferStorage::Private, "image embeddings");
     const auto encode = [&] {
       metal::CommandGraph graph;
-      encoder->encode(graph, grid, pixels, embeddings);
+      encoder->encode(graph, grid, pixels, embeddings, {0, descriptor.vision.depth});
       return backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds;
     };
 
@@ -528,8 +526,6 @@ struct CycleTiming final {
   double wallSeconds = 0.0;
   uint64_t commands = 0;
   uint64_t tokens = 0;
-  uint64_t rows = 0;
-  uint64_t expertBytes = 0;
 };
 
 // Each answer's first two cycles, a lane's: its place among the active lanes,
@@ -564,9 +560,8 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
   auto results = executor.decode(plan, items);
   if (results.size() != lanes.size())
     throw std::runtime_error("decode width changed");
-  uint64_t tokens = 0, rows = 0;
+  uint64_t tokens = 0;
   for (size_t index = 0; index < lanes.size(); ++index) {
-    rows += results[index].draftedTokens + 1;
     tokens += results[index].outputTokens.size();
     for (const uint32_t token : results[index].outputTokens)
       for (const uint64_t word : {uint64_t{index}, uint64_t{token}})
@@ -585,7 +580,7 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
   const auto finished = std::chrono::steady_clock::now();
   return {executor.telemetry().lastDecodeGpuSeconds,
           std::chrono::duration<double>(finished - started).count(),
-          BackendInstrumentation::submittedCommands(backend) - submissionsBefore, tokens, rows};
+          BackendInstrumentation::submittedCommands(backend) - submissionsBefore, tokens};
 }
 
 } // namespace
@@ -597,8 +592,8 @@ int main(int argc, char **argv) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
-                     "[--ple-memory auto|off|SIZE] [--ple-file-cache on|off|auto] [--max-memory SIZE] [--max-context N] "
-                     "[--host-log FILE] [--cycle-log FILE] [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
+                     "[--ple-memory auto|off|SIZE] [--ple-file-cache on|off|auto] "
+                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
@@ -611,8 +606,7 @@ int main(int argc, char **argv) {
       uint32_t promptTokens = 512;
       uint32_t cycles = 4;
       // The widest width profiled, B1 through it.
-      uint32_t widths = 4, maxContext = 0;
-      uint64_t maxMemory = 0;
+      uint32_t widths = 4;
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
       std::vector<ops::ImageGrid> grids;
@@ -620,7 +614,7 @@ int main(int argc, char **argv) {
       model::ModelLoadOptions loadOptions;
       tools::StreamedSettings streamed;
       bool textOptions = false;
-      std::string dispatchList, cycleLog, hostLog;
+      std::string dispatchList;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
       std::optional<uint32_t> stepRows;
       // Rows a lane every step takes at every width (--lane-rows), in place
@@ -663,12 +657,6 @@ int main(int argc, char **argv) {
           if (value != "on" && value != "off")
             throw std::invalid_argument(std::string(option) + " takes on or off");
           *found->second = value == "on";
-        } else if (option == "--max-memory") {
-          maxMemory = tools::parseBytes(value);
-          if (!maxMemory)
-            throw std::invalid_argument("--max-memory takes a positive integer byte count with optional K, M or G");
-        } else if (option == "--max-context") {
-          maxContext = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--prompt-tokens") {
           promptTokens = parseCount(value, 1, UINT32_MAX, option);
         } else if (option == "--cycles") {
@@ -720,14 +708,6 @@ int main(int argc, char **argv) {
           int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
         } else if (option == "--lane-rows") {
           laneRows = parseCount(value, 1, model::ExecutionLimits::targetVerifyRows, option);
-        } else if (option == "--host-log") {
-          if (value.empty())
-            throw std::invalid_argument("--host-log needs a path");
-          hostLog = value;
-        } else if (option == "--cycle-log") {
-          if (value.empty())
-            throw std::invalid_argument("--cycle-log needs a path");
-          cycleLog = value;
         } else if (option == "--dispatch-list") {
           dispatchList = value;
         } else if (option == "--images") {
@@ -738,8 +718,6 @@ int main(int argc, char **argv) {
       }
       if (!grids.empty() && textOptions)
         throw std::invalid_argument("--images takes no other option than --cycles");
-      if (!hostLog.empty() && (hostLog == cycleLog || hostLog == dispatchList))
-        throw std::invalid_argument("--host-log requires a separate path");
       if (servingCheck && (!warmups || stepRows || laneRows))
         throw std::invalid_argument("--serving-check takes --warmups on and forces its own steps");
 
@@ -751,10 +729,8 @@ int main(int argc, char **argv) {
         profileImages(backend, root, grids, cycles);
         return 0;
       }
-      if (maxContext && uint64_t{promptTokens} + answer.tokens > maxContext)
-        throw std::invalid_argument("prompt and answer budgets exceed --max-context");
       // The model's record and its prompts, refused before Metal opens where they do not fit it.
-      const model::ModelDescriptor descriptor = model::servedFor(model::inspectModelRoot(root), maxContext);
+      const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
       if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
         throw std::invalid_argument(*refusal);
       std::vector<std::vector<uint32_t>> prompts =
@@ -781,14 +757,8 @@ int main(int argc, char **argv) {
       loadOptions.lanes = runtimeLanes;
       // The routed experts and the PLE table as splash serve's plan holds
       // them, unless --expert-memory or --ple-memory says otherwise.
-      const auto &device = backend.capabilities();
-      // A configured cap must still leave the serving policy's working-set margin.
-      const uint64_t limit = maxMemory ? EngineMemoryPolicy::hardBudgetBytes(
-                                             device.recommendedMaxWorkingSetBytes, maxMemory, device.physicalMemoryBytes)
-                                       : device.recommendedMaxWorkingSetBytes;
-      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat,
-                               maxMemory, streamed, loadOptions, maxContext);
-      model::LoadedModel model = tools::loadModel(backend, root, descriptor, loadOptions, maxMemory);
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, 0, streamed, loadOptions);
+      model::LoadedModel model = tools::loadModel(backend, root, descriptor, loadOptions);
       const uint32_t routesPerToken =
           std::visit([](const auto &layout) { return layout.moeBlockShape().routesPerToken(); }, descriptor.target);
 
@@ -809,7 +779,7 @@ int main(int argc, char **argv) {
           std::max((pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages,
                    model::ExecutionLimits::runwayPages(extentPages, runtimeLanes, kvLayout.blockPages()));
       MemoryGovernor governor(
-          backend, limit, 1, 1,
+          backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
           queryHostMemory, 0);
       // Every allocation through the governor is for a claim: the profile's
       // are a start's, one Floor claim for its whole run.
@@ -960,50 +930,12 @@ int main(int argc, char **argv) {
         if (laneRows)
           model::RuntimeInstrumentation::forceStepRows(executor, *laneRows * static_cast<uint32_t>(active.size()));
         std::vector<CycleTiming> fused;
-        std::vector<std::vector<metal::HostStepTrace>> hostCycles;
         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
         answerCycles.clear();
         outputDigest = 0xcbf29ce484222325ULL;
-        // The store counter includes read-ahead and is not physical disk traffic.
-        const auto *loggedStore = cycleLog.empty() ? nullptr : experts;
         for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
-          if (!hostLog.empty()) BackendInstrumentation::traceHostSteps(backend, true);
-          const uint64_t before = loggedStore ? loggedStore->readBytes() : 0;
           fused.push_back(decodeCycle(backend, executor, active));
-          if (!hostLog.empty()) {
-            BackendInstrumentation::traceHostSteps(backend, false);
-            hostCycles.push_back(BackendInstrumentation::takeHostSteps(backend));
-          }
-          if (loggedStore)
-            fused.back().expertBytes = loggedStore->readBytes() - before;
           refill(active);
-        }
-        // Do not put filesystem I/O on the timed path or sort before exporting.
-        if (!hostLog.empty()) {
-          std::ofstream out;
-          out.exceptions(std::ios::failbit | std::ios::badbit);
-          out.open(active.size() == 1 ? hostLog : hostLog + ".B" + std::to_string(active.size()));
-          out.precision(17);
-          out << "cycle,sequence,step,before_start,before_end,pickup,done,after_start,after_end,"
-                 "beside_start,beside_end,spin_start,spin_end\n";
-          for (size_t i = 0; i < hostCycles.size(); ++i)
-            for (const auto &s : hostCycles[i])
-              out << i + 1 << ',' << s.sequence << ',' << s.step << ',' << s.beforeStart << ',' << s.beforeEnd
-                  << ',' << s.pickup << ',' << s.done << ',' << s.afterStart << ',' << s.afterEnd
-                  << ',' << s.besideStart << ',' << s.besideEnd << ',' << s.spinStart << ',' << s.spinEnd << '\n';
-          out.close();
-        }
-        if (!cycleLog.empty()) {
-          std::ofstream out;
-          out.exceptions(std::ios::failbit | std::ios::badbit);
-          out.open(active.size() == 1 ? cycleLog : cycleLog + ".B" + std::to_string(active.size()));
-          out.precision(12);
-          out << "cycle,rows,tokens,commands,wall_ms,gpu_ms,expert_bytes\n";
-          uint32_t index = 0;
-          for (const auto &t : fused)
-            out << ++index << ',' << t.rows << ',' << t.tokens << ',' << t.commands << ','
-                << t.wallSeconds * 1e3 << ',' << t.gpuSeconds * 1e3 << ',' << t.expertBytes << '\n';
-          out.close();
         }
         // Attribute only the timed cycles. Replays, --experts and --census
         // run more cycles and would inflate the per-cycle counts below.
@@ -1170,12 +1102,6 @@ int main(int argc, char **argv) {
       }
       for (uint32_t index = 0; index < widths; ++index)
         executor.end(lanes[index].id);
-      if (maxMemory) {
-        const auto peak = backend.refreshMemoryStats().peakAllocatedBytes;
-        std::printf("Metal allocations: peak %llu bytes, limit %llu bytes\n",
-                    static_cast<unsigned long long>(peak), static_cast<unsigned long long>(limit));
-        if (peak > limit) throw std::runtime_error("Metal allocation peak exceeded --max-memory");
-      }
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "decode-profile: " << error.what() << '\n';

@@ -1,4 +1,3 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 // The engine's allocation template and its helpers; only Engine.cpp and EngineMemory.cpp include this.
@@ -23,7 +22,7 @@ struct StateBuffers final {
 };
 
 inline PromptIdentity promptIdentity(const EngineRequest &request) noexcept {
-  return {request.images, request.cacheSalt, request.scoreTokens.empty()};
+  return {request.images, request.cacheSalt};
 }
 
 // KV pages on their way back count as a refusal for memory too: the ledger decides whether the claim waits.

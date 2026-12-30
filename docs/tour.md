@@ -1,3 +1,4 @@
+<!-- Modified by ifndevsol for Splash Steering. See NOTICE. -->
 # A tour of the code
 
 Read this first; [Internals](internals.md) holds the rules. This page follows
@@ -10,6 +11,10 @@ tokens and runs the model. They exchange frames over the engine's stdin and
 stdout, which `server/protocol.py` and `runtime/engine/Protocol.hpp` define.
 
 ## A request
+
+To follow steering through these steps, see [from request to rows](steering-runtime.md#from-request-to-rows).
+The server resolves a preset while preparing the job; the engine looks up
+names in the loaded bank. A later change of the default cannot edit that job.
 
 1. `FrontendServer` (`server/server.py`) gives the connection a slot and, once
    a request arrives on it, a thread (`server/connections.py`).

@@ -1,4 +1,4 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
@@ -22,10 +22,6 @@
 #include <vector>
 
 namespace splash::model {
-
-int32_t LoadedModel::findSteeringVector(std::string_view name) const noexcept {
-  return steeringBank ? steeringBank->find(name) : -1;
-}
 
 std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root, const ModelDescriptor &descriptor) {
   if (!descriptor.hasVision()) return nullptr;
@@ -132,6 +128,9 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   result.descriptor = descriptor;
   if (!result.descriptor.valid())
     throw std::invalid_argument("model descriptor is invalid");
+  if (options.steeringBank && options.steeringBank->layout() != descriptor.steeringLayout())
+    throw std::invalid_argument("steering bank was prepared for a different model layout");
+  result.steeringBank = options.steeringBank;
   result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
   WeightImages &images = *result.images;
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA
@@ -156,14 +155,6 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   if (result.descriptor.lora)
     result.manifestFingerprintSha256 =
         weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
-  if (!options.steeringVecPaths.empty()) {
-    const auto geometry = targetGeometry(result);
-    auto bank = std::make_shared<SteeringBank>();
-    for (const std::string &path : options.steeringVecPaths) {
-      bank->load(backend, path, geometry.layers, geometry.hiddenSize);
-    }
-    result.steeringBank = std::move(bank);
-  }
   return result;
 }
 

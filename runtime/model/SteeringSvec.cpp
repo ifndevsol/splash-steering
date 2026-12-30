@@ -1,7 +1,12 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #include "model/SteeringSvec.hpp"
 
+#include "model/Model.hpp"
+
 #include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CFCharacterSet.h>
+#include <CoreFoundation/CFString.h>
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -12,9 +17,12 @@
 namespace splash::model {
 namespace {
 
-constexpr char kSvecMagic[8] = {'S', 'V', 'E', 'C', '0', '0', '0', '1'};
-constexpr uint32_t kSvecVersion = 1u;
+struct MaskPair {
+  uint64_t ffn, attn;
+};
+static_assert(sizeof(MaskPair) == 16);
 constexpr uint32_t kSvecDtypeBf16 = 1u;
+constexpr uint32_t kSvecFfnBranch = 1u;
 constexpr size_t kSvecNameBytes = 64u;
 
 struct SvecHeader {
@@ -34,8 +42,25 @@ struct SvecHeader {
 
 static_assert(sizeof(SvecHeader) == 128u, "SvecHeader must be 128 bytes");
 
-uint32_t popcount64(uint64_t x) noexcept {
-  return static_cast<uint32_t>(__builtin_popcountll(x));
+// Match the converter and HTTP layer: Unicode L, M, N, P, S and internal ASCII spaces.
+// A name accepted only by the native loader cannot be selected through the API.
+bool printableName(CFStringRef name) {
+  const CFIndex n = CFStringGetLength(name);
+  for (CFIndex i = 0; i < n; ++i) {
+    const UniChar c = CFStringGetCharacterAtIndex(name, i);
+    if (c == ' ') continue;
+    UTF32Char scalar = c;
+    if (CFStringIsSurrogateHighCharacter(c)) {
+      if (++i == n) return false;
+      scalar = CFStringGetLongCharacterForSurrogatePair(c, CFStringGetCharacterAtIndex(name, i));
+    }
+    const auto member = [&](CFCharacterSetPredefinedSet set) {
+      return CFCharacterSetIsLongCharacterMember(CFCharacterSetGetPredefined(set), scalar);
+    };
+    if (!member(kCFCharacterSetAlphaNumeric) && !member(kCFCharacterSetPunctuation) && !member(kCFCharacterSetSymbol))
+      return false;
+  }
+  return true;
 }
 
 uint32_t ieeeCrc32(uint32_t crc, const uint8_t *data, size_t len) noexcept {
@@ -52,9 +77,34 @@ uint32_t ieeeCrc32(uint32_t crc, const uint8_t *data, size_t len) noexcept {
 
 } // namespace
 
-uint32_t SteeringBank::load(metal::MetalBackend &backend,
-                            const std::string &path, uint32_t targetLayers,
-                            uint32_t targetHiddenSize) {
+void SteeringPlan::include(const SteeringBank *bank, const SteeringSpec &spec, const SteeringSpec &first) {
+  if (!spec.active() && !first.active()) return;
+  uniform = uniform && spec == first;
+  for (const SteeringOp &op : spec.operations()) {
+    if (!bank || static_cast<uint32_t>(op.vectorId) >= bank->size() ||
+        !std::isfinite(op.projScale) || !std::isfinite(op.addScale))
+      throw std::invalid_argument("invalid steering operation");
+    if (selected && slots.data() != bank->slots_.data())
+      throw std::invalid_argument("mixed steering banks");
+    slots = bank->slots_;
+    selected |= 1u << op.vectorId;
+  }
+}
+
+std::shared_ptr<const SteeringBank> SteeringBank::open(metal::MetalBackend &backend,
+                                                        std::span<const std::string> paths, SteeringLayout target) {
+  if (paths.empty()) return {};
+  if (!target.layers || target.layers > kSvecMaxLayers)
+    throw std::invalid_argument("no supported steering layout for this logical depth");
+  if (paths.size() > kSvecMaxVectors) throw std::invalid_argument("too many steering vectors (limit 8)");
+  auto bank = std::make_shared<SteeringBank>();
+  for (const auto &path : paths) bank->load(backend, path, target);
+  return bank;
+}
+
+uint32_t SteeringBank::load(metal::MetalBackend &backend, const std::string &path, SteeringLayout target) {
+  if ((!empty() && layout_ != target) || target.layers > kSvecMaxLayers)
+    throw std::runtime_error("inconsistent steering layout");
   if (vectors_.size() >= kSvecMaxVectors) {
     throw std::runtime_error("too many steering vectors (limit 8)");
   }
@@ -73,42 +123,57 @@ uint32_t SteeringBank::load(metal::MetalBackend &backend,
   if (!in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
     throw std::runtime_error("failed to read steering vector header: " + path);
   }
-  if (std::memcmp(hdr.magic, kSvecMagic, sizeof(kSvecMagic)) != 0 ||
-      hdr.version != kSvecVersion || hdr.dtype != kSvecDtypeBf16) {
+  // Legacy files always name the post-merge residual. Require v2 when
+  // changing that boundary, even if a single mask pair fits in the header.
+  const bool branch = hdr.flags == kSvecFfnBranch;
+  const bool extended = hdr.numLayers > 64 || branch;
+  if (std::memcmp(hdr.magic, extended ? "SVEC0002" : "SVEC0001", sizeof(hdr.magic)) != 0 ||
+      hdr.version != (extended ? 2u : 1u) || hdr.dtype != kSvecDtypeBf16 || (hdr.flags & ~kSvecFfnBranch) ||
+      std::ranges::any_of(hdr.reserved, [](uint32_t value) { return value != 0; })) {
     throw std::runtime_error("unsupported steering vector header: " + path);
   }
   if (!hdr.numLayers || hdr.numLayers > kSvecMaxLayers || !hdr.hiddenSize ||
-      hdr.rank != kSvecMaxRank || hdr.hiddenSize != targetHiddenSize || hdr.numLayers > targetLayers) {
+      hdr.rank != kSvecMaxRank || hdr.hiddenSize != target.hiddenSize || hdr.numLayers > target.layers ||
+      (target.logical && hdr.numLayers != target.layers)) {
     throw std::runtime_error("invalid steering vector dimensions: " + path);
   }
 
-  const uint64_t mask = hdr.ffnLayerMask | hdr.attnLayerMask;
-  if (!mask || (hdr.numLayers < 64 && (mask >> hdr.numLayers) != 0)) {
+  // Word 0 stays in the compatible 128-byte header. Further pairs, in
+  // logical order, precede the BF16 rows. Both CRC and cache key cover them.
+  std::array<MaskPair, (kSvecMaxLayers + 63) / 64> masks{};
+  masks[0] = {hdr.ffnLayerMask, hdr.attnLayerMask};
+  const uint32_t words = (hdr.numLayers + 63) / 64;
+  const size_t extra = (words - 1) * sizeof(MaskPair);
+  if (extra && !in.read(reinterpret_cast<char *>(masks.data() + 1), static_cast<std::streamsize>(extra)))
+    throw std::runtime_error("truncated steering vector masks: " + path);
+  const auto &last = masks[words - 1];
+  const uint32_t used = hdr.numLayers % 64;
+  if (used && (last.ffn | last.attn) >> used)
     throw std::runtime_error("invalid steering vector layer masks: " + path);
+  uint32_t rows = 0;
+  bool hasFfn = false;
+  for (uint32_t i = 0; i < words; ++i) {
+    if (masks[i].attn && !target.mixer)
+      throw std::runtime_error("this target has no separate steering mixer branch: " + path);
+    hasFfn |= masks[i].ffn != 0;
+    rows += std::popcount(masks[i].ffn) + std::popcount(masks[i].attn);
   }
-  const uint64_t ffnCount = popcount64(hdr.ffnLayerMask);
-  const uint64_t attnCount = popcount64(hdr.attnLayerMask);
+  if (branch && (!target.ffnBranch || !hasFfn))
+    throw std::runtime_error("FFN branch steering needs a pre-merge target and FFN rows: " + path);
   const size_t layerBytes = size_t{hdr.hiddenSize} * sizeof(uint16_t);
-  const uint64_t ffnBytes = ffnCount * layerBytes;
-  const uint64_t attnBytes = attnCount * layerBytes;
-  if (ffnBytes + attnBytes > UINT32_MAX || fileSize != sizeof(SvecHeader) + ffnBytes + attnBytes) {
+  const size_t bytes = rows * layerBytes;
+  if (!rows || bytes > (32u << 20) || fileSize != sizeof(SvecHeader) + extra + bytes)
     throw std::runtime_error("steering vector byte size mismatch: " + path);
-  }
-
-  std::vector<uint8_t> payload(static_cast<size_t>(ffnBytes + attnBytes));
-  if (!payload.empty() &&
-      !in.read(reinterpret_cast<char *>(payload.data()),
-               static_cast<std::streamsize>(payload.size()))) {
+  std::vector<uint8_t> payload(bytes);
+  if (!in.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(bytes)))
     throw std::runtime_error("failed to read steering vector payload: " + path);
-  }
 
   SvecHeader zeroCrc = hdr;
   zeroCrc.crc32 = 0u;
   uint32_t crc =
       ieeeCrc32(0u, reinterpret_cast<const uint8_t *>(&zeroCrc), sizeof(zeroCrc));
-  if (!payload.empty()) {
-    crc = ieeeCrc32(crc, payload.data(), payload.size());
-  }
+  if (extra) crc = ieeeCrc32(crc, reinterpret_cast<const uint8_t *>(masks.data() + 1), extra);
+  crc = ieeeCrc32(crc, payload.data(), payload.size());
   if (crc != hdr.crc32) {
     throw std::runtime_error("steering vector CRC32 mismatch: " + path);
   }
@@ -125,6 +190,15 @@ uint32_t SteeringBank::load(metal::MetalBackend &backend,
   while (nameLen < kSvecNameBytes && hdr.name[nameLen] != '\0') {
     ++nameLen;
   }
+  if (!nameLen || nameLen == kSvecNameBytes || hdr.name[0] == ' ' || hdr.name[nameLen - 1] == ' ' ||
+      std::any_of(hdr.name + nameLen, hdr.name + kSvecNameBytes, [](char c) { return c != 0; }))
+    throw std::runtime_error("invalid steering name or padding: " + path);
+  const auto name = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(hdr.name), nameLen,
+                                            kCFStringEncodingUTF8, false);
+  if (!name) throw std::runtime_error("invalid UTF-8 steering name: " + path);
+  const bool printable = printableName(name);
+  CFRelease(name);
+  if (!printable) throw std::runtime_error("non-printable steering name: " + path);
   vec.name.assign(hdr.name, nameLen);
   if (find(vec.name) >= 0) {
     throw std::runtime_error("duplicate steering vector name: " + vec.name);
@@ -133,36 +207,42 @@ uint32_t SteeringBank::load(metal::MetalBackend &backend,
   CC_SHA256_CTX hash;
   CC_SHA256_Init(&hash);
   CC_SHA256_Update(&hash, &hdr, offsetof(SvecHeader, name));
+  if (extra) CC_SHA256_Update(&hash, masks.data() + 1, static_cast<CC_LONG>(extra));
   CC_SHA256_Update(&hash, payload.data(), static_cast<CC_LONG>(payload.size()));
   CC_SHA256_Final(vec.contentDigest.data(), &hash);
   vec.numLayers = hdr.numLayers;
   vec.hiddenSize = hdr.hiddenSize;
   vec.rank = hdr.rank;
-  vec.ffnMask = hdr.ffnLayerMask;
-  vec.attnMask = hdr.attnLayerMask;
 
-  const uint8_t *cursor = payload.data();
-  for (uint32_t l = 0; l < hdr.numLayers; ++l) {
-    if ((hdr.ffnLayerMask & (1ULL << l)) != 0ULL) {
-      metal::MetalBuffer buf = backend.allocateBuffer(
-          layerBytes, metal::BufferStorage::Shared, "steering-ffn");
-      std::memcpy(buf.contents(), cursor, layerBytes);
-      vec.ffnLayers[l] = std::move(buf);
-      cursor += layerBytes;
+  // One allocation per file, not one page-rounded buffer per layer. Build
+  // suffix views once: MetalBuffer::from itself allocates on the host.
+  auto buffer = backend.allocateBuffer(payload.size(), metal::BufferStorage::Shared, "steering");
+  std::memcpy(buffer.contents(), payload.data(), payload.size());
+  size_t offset = 0;
+  const auto bind = [&](auto &layers, uint64_t MaskPair::*field) {
+    layers.resize(hdr.numLayers);
+    for (uint32_t layer = 0; layer < hdr.numLayers; ++layer) {
+      if (!((masks[layer / 64].*field) & (uint64_t{1} << (layer % 64)))) continue;
+      layers[layer] = buffer.from(offset);
+      offset += layerBytes;
     }
-  }
-  for (uint32_t l = 0; l < hdr.numLayers; ++l) {
-    if ((hdr.attnLayerMask & (1ULL << l)) != 0ULL) {
-      metal::MetalBuffer buf = backend.allocateBuffer(
-          layerBytes, metal::BufferStorage::Shared, "steering-attn");
-      std::memcpy(buf.contents(), cursor, layerBytes);
-      vec.attnLayers[l] = std::move(buf);
-      cursor += layerBytes;
-    }
-  }
+  };
+  bind(vec.ffnLayers, &MaskPair::ffn);
+  bind(vec.attnLayers, &MaskPair::attn);
 
+  static_assert(kSvecMaxVectors <= 8);
   const uint32_t id = static_cast<uint32_t>(vectors_.size());
+  if (vectors_.empty()) slots_.resize(target.layers);
   vectors_.push_back(std::move(vec));
+  for (uint32_t i = 0; i < hdr.numLayers; ++i) {
+    if (vectors_.back().ffnLayers[i]) {
+      auto &slots = branch ? slots_[i].ffnBranch : slots_[i].residual;
+      slots |= 1u << id;
+    }
+    if (vectors_.back().attnLayers[i]) slots_[i].mixer |= 1u << id;
+  }
+  allocatedBytes_ += buffer.allocatedBytes();
+  layout_ = target;
   return id;
 }
 
@@ -195,15 +275,13 @@ int32_t SteeringBank::find(std::string_view name) const noexcept {
 }
 
 metal::MetalBuffer SteeringBank::layerBuffer(uint32_t vectorId, uint32_t layer,
-                                             bool isAttn) const noexcept {
-  if (vectorId >= vectors_.size() || layer >= kSvecMaxLayers) {
+                                             SteeringSite site) const noexcept {
+  if (vectorId >= vectors_.size() || layer >= slots_.size() || !(slots_[layer].mask(site) & (1u << vectorId)))
     return {};
-  }
+  // A set bit also proves the row exists in this file, possibly shorter
+  // than the target. An FFN row belongs to exactly one of the two sites.
   const SteeringVector &v = vectors_[vectorId];
-  if (layer >= v.numLayers) {
-    return {};
-  }
-  return isAttn ? v.attnLayers[layer] : v.ffnLayers[layer];
+  return site == SteeringSite::Mixer ? v.attnLayers[layer] : v.ffnLayers[layer];
 }
 
 std::vector<std::string> SteeringBank::names() const {

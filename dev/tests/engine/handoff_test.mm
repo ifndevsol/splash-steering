@@ -1,4 +1,3 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 // ane::Handoff between Metal commands and an agent the CPU plays: whatever the agent does, a command completes within
 // the bound and the backend stays healthy.
 #include "AwakeClock.hpp"
@@ -162,12 +161,7 @@ private:
         default: break;
         }
       }
-      // Model work, not a coalescible sleep: in the background a 20 ms
-      // timer can exceed the handoff's 100 ms timeout. Leave Late untouched.
-      if (pace_.count()) {
-        const auto until = AwakeClock::now() + pace_;
-        while (AwakeClock::now() < until) std::this_thread::yield();
-      }
+      std::this_thread::sleep_for(pace_);
       job.event.signal(job.signal);
       report(job, true);
     }

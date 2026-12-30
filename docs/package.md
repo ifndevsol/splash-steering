@@ -1,5 +1,11 @@
-<!-- Modified by the Splash Steering fork (ifndevsol). See NOTICE. -->
+<!-- Modified for activation steering. See NOTICE. -->
 # Package
+
+This page describes the **upstream** distribution process. Its download URLs,
+signing, update channels and Homebrew instructions do not publish or install
+Splash Steering. For this fork, use the [source build](../README.md#build-from-source).
+A runtime archive is not a source archive: the latter includes the tests,
+conversion tools and input manifests, not the models or steering vectors.
 
 Release archives contain no Hugging Face credentials.
 Users accessing private models supply their own `HF_TOKEN` or Hugging Face login.
@@ -41,7 +47,10 @@ public tap, including a real model request and preservation of user data. Run
 `make -o build/splash package` ships an engine built on another Mac as it is, as
 do `app`, `dmg` and `release-app` with that option: without it `make` compiles
 the engine again where this Mac lacks its SDK. Each stops where the engine was
-not built from this checkout's sources.
+not built from this checkout's sources, but looks at `build/splash` alone: compare
+the SHA-256 of `splash.metallib` and `host-step.metallib` in the archive and in
+the app with those of the Mac that built them. Kernels of another version, or a
+missing `host-step.metallib`, go unnoticed.
 
 Before publishing, verify that the models the README names and the draft
 repositories of `families.FAMILIES` are publicly accessible. Check the installed
@@ -105,7 +114,9 @@ start after an update takes a couple of minutes
 is Ctrl+C's SIGINT to the group. When a server ends unasked, as a start that
 fails or a server that stops restarting its engine does, the app shows the
 failure its serve record names. Switching models stops one server and starts
-the next. The app starts nothing by itself: its window opens on the Server,
+the next. The app starts nothing by itself, unless **Start when Splash opens**,
+off by default among the launch options, has it start the last model picked:
+its window opens on the Server,
 where models download, start and switch, beside the Chat; the menu bar's panel
 and the Chat's composer start and switch them too. The toolbar's switch
 opens the Chat, whose sidebar of conversations ⌘B hides, and the Server's
@@ -125,7 +136,7 @@ window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. The app keeps the launch options in
 `LaunchOption.all`. It sets the model and offline mode itself. The command
 line also offers `--revision`, `--draft-revision` and `--reasoning-effort`.
-The fork's repeatable `--steering-vec`, `--steering-default` and
+The repeatable `--steering-vec`, `--steering-default` and
 `--steering-alias` lists are CLI-only. See the [steering guide](steering.md).
 
 ### Memory and launch options

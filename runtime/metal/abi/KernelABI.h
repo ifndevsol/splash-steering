@@ -1,4 +1,4 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // Shader prelude. The ABI headers below also compile as host C++; their

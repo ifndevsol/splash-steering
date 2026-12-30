@@ -1,96 +1,108 @@
-<!-- Modified by ifndevsol. Original Splash README: UPSTREAM.md. -->
 # Splash Steering
 
-English · [Русский](README.ru.md) · [User guide](docs/steering.md) · [OpenAPI](docs/steering.openapi.json) · [SVEC0001](docs/svec.md) · [Upstream README](UPSTREAM.md)
+<!-- Modified by ifndevsol for the Splash Steering fork. See NOTICE. -->
 
-**One Qwen4-35B-A3B model, up to eight steering vectors.** Load rank-one SVEC0001 files once, then change the ordered selection without duplicating weights, registering model aliases or restarting the server.
+English · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-**Release candidate: [v1.0.0-rc.1](https://github.com/ifndevsol/splash-steering/releases/tag/v1.0.0-rc.1).** This is an experimental fork of Splash 1.9.2, not an official Splash release.
+Change how a local model answers **one request at a time**. For example, ask the same question twice and steer the second answer toward brevity. The prompt and model weights stay the same. Splash applies a direction to selected layers during inference.
 
-[What changes](docs/release-notes/steering-1.0.0.md) · [Automation clients](docs/steering.md#automation-clients)
+This is the source fork of [Splash 1.9.3](https://github.com/incoai/splash/tree/0f6074d4fb75d46f692ba410fe993916ae7b6cec) for Apple silicon. It includes the Metal operator, model adapters, vector loader, server API and tests. [Upstream PR #1631](https://github.com/incoai/splash/pull/1631) covers only the operator and its checks. The upstream app and Homebrew package do not install this fork.
 
-## Build the fork
+[User guide](docs/steering.md) · [Model coverage](docs/steering-runtime.md) · [Experiments](docs/steering-validation.md) · [Migrating from v1.0.0-rc.1](docs/release-notes/steering-1.0.0.md)
 
-Use an Apple Silicon Mac with [Apple GPU family 9 or newer](runtime/metal/DeviceCapabilities.cpp) (M3 or later), macOS 26.4+, Xcode 26+, a Metal 4 compiler with `uint4b_format` tensor support and Python 3.12–3.14. See [toolchain notes](docs/README.md). Build the Python server and native engine together: the internal request layout differs from stock 1.9.2. The upstream Homebrew package does not install this fork. Use `./splash` from the checkout.
+## Build from source
 
-```sh
-git clone https://github.com/ifndevsol/splash-steering.git
-cd splash-steering
-make -j4 install-environment all
-./splash serve --help
-```
-
-## Try one vector
-
-No weights or vectors are included. The example model is [suggested for 24 GB of memory](install/suggested-models.tsv). Allow about [37 GB for downloads](docs/server.md#model-storage), including its draft and vision projector. For offline use, prepare [local model files](docs/models.md#local-model-files) first.
-
-Get `vectors/qwen4-35b-a3b/lang/ru/prompt-contrast-greedy.allrec.raw.gguf` from [Cudecnik](https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix/tree/671ab98d43978f1dc621cb91310d75de6c75a3d2) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Put it in the checkout root and run:
+Use an Apple M3 or newer, macOS 26.4+, Python 3.12–3.14 and Xcode 26+ with a Metal 4 compiler that supports `uint4b_format`. See the [toolchain notes](docs/README.md). If you already have this fork, use its root and run the last two commands. Keep the launcher, server, engine and Metal libraries from the same checkout.
 
 ```sh
-shasum -a 256 prompt-contrast-greedy.allrec.raw.gguf
+git clone https://github.com/ifndevsol/splash-steering.git &&
+  cd splash-steering &&
+  make -j4 install-environment all &&
+  ./splash serve --help
 ```
 
-Compare the full SHA-256 with that path in the author's `SHA256SUMS` at the linked revision. **Stop if it differs.** Use a fresh output path: the converter overwrites existing output. See [format and CRC check](docs/svec.md).
+To check the operator **without downloading a model**, run:
 
 ```sh
-.venv/bin/python -B dev/tools/gguf_to_svec.py prompt-contrast-greedy.allrec.raw.gguf ru.svec --name ru --mask ffn &&
-./splash serve --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
-  --host 127.0.0.1 --port 8080 --steering-vec "$PWD/ru.svec"
+make -j4 build/engine-tests/qwen4-kernels build/splash.metallib &&
+  MTL_SHADER_VALIDATION=1 build/engine-tests/qwen4-kernels build/splash.metallib steering
 ```
 
-Wait for `Ready`. In another terminal, check that `loaded` includes `ru` and `active` is empty. Then try steering just one answer. These examples assume no [API key](docs/server.md#network-and-authentication). The scale is illustrative.
+## Try one direction
+
+**1. Convert the vector.** Run this in the same shell from the repository root. It fetches [Cudecnik’s `verbosity` direction](https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix/tree/671ab98d43978f1dc621cb91310d75de6c75a3d2) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), checks the pinned file and converts its F32 rows to BF16 in a temporary directory. Stop on any error. The `ffn` mask here targets the outgoing residual of Qwen4 layers 4–39.
 
 ```sh
-curl --noproxy '*' -fsS -H 'X-Splash-Control: 1' http://127.0.0.1:8080/v1/steering
-curl --noproxy '*' -sS -H 'Content-Type: application/json' http://127.0.0.1:8080/v1/chat/completions \
-  --data '{"model":"unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
-           "messages":[{"role":"user","content":"Explain rain in one sentence."}],
-           "steering":{"vector":"ru","proj_scale":0,"add_scale":0.0727}}'
+vectors=$(mktemp -d "${TMPDIR:?}/splash-vectors.XXXXXXXX") &&
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --max-filesize 296704 \
+    'https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix/resolve/671ab98d43978f1dc621cb91310d75de6c75a3d2/vectors/qwen4-35b-a3b/verbosity/prompt-contrast-greedy.allrec.raw.gguf' \
+    -o "$vectors/verbosity.gguf" &&
+  printf '%s  %s\n' 0ab67193d8aae63f7e264b6554fdbef77bf6aad562ee9ca39b1af356172e9fdf "$vectors/verbosity.gguf" | shasum -a 256 -c - &&
+  .venv/bin/python -IB dev/tools/gguf_to_svec.py "$vectors/verbosity.gguf" "$vectors/verbosity.svec" \
+    --name verbosity --mask ffn --hidden 2048 --layers 40
 ```
 
-- Loading alone leaves steering off. Use `--steering-default ru:0:0.0727` at startup for a default, or `"steering":{}` on a request to bypass it.
-- Repeat `--steering-vec` for additional files. An ordered array replaces the preset. The Metal path combines eligible operations, preserving intermediate rounding; unsupported shapes use sequential kernels.
-- To change future requests, POST `revision` and `active` to the [local control API](docs/api.md#qwen4-steering-fork-only). Both methods require the control header and no Origin. Do not expose this endpoint. See [how to enable, clear and handle conflicts](docs/steering.md). New files require a restart. Press Ctrl+C to stop the server.
+**2. Load it without enabling it.** Keep this terminal open. First use can download the model and its paired draft, tens of gigabytes in total. See [local files](docs/models.md#local-model-files) if you have them. Upgrading? [Read the cache warning first](docs/release-notes/steering-1.0.0.md).
+
+```sh
+./splash serve --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS \
+  --host 127.0.0.1 --port 8080 --steering-vec "${vectors:?}/verbosity.svec"
+```
+
+**3. Compare answers.** From a second terminal at the same repository root, run:
+
+```sh
+.venv/bin/python -IB dev/tools/test-steering-api.py --port 8080 \
+  --stack 'verbosity::-0.075' --max-tokens 512 --prompt 'How does a compass work?'
+```
+
+The [comparison tool](dev/tools/test-steering-api.py) sends the same prompt with steering off, with zero scale, then at −0.075. If the zero control differs from the baseline, the tool automatically sends a fourth request with steering off and exits with a nonzero status (`1`). A shorter answer is not necessarily a better answer.
+
+## Use the API
+
+Add **one** of these fragments to a [Chat Completions](docs/api.md#activation-steering) request. Explicitly bypass all presets:
+
+```json
+{"steering":{}}
+```
+
+Or select the loaded direction for this answer:
+
+```json
+{"steering":{"vector":"verbosity","add_scale":-0.075}}
+```
+
+- To combine directions, send an ordered array of 1–8 operations with distinct loaded names. Order matters. An empty array is invalid here.
+- Omit `steering` or send `null` to inherit the model alias preset, if any, then the server default. Loading a file alone does not activate it.
+- Use [local control](docs/steering.md) to change the default for **other clients** without restarting. `GET` and `POST /v1/steering` require loopback TCP, `X-Splash-Control: 1` and no `Origin`. Post the current revision; on `409`, read again. `active: []` clears the default. Prepared jobs keep their settings. New files require a restart.
 
 ## Models
 
-These are [suggested models](install/suggested-models.tsv) for ordinary inference. **Only Qwen4-35B-A3B supports steering.** The GGUF and MLX IDs below refer to model weights, not to steering files.
+The runtime has adapters for all nine Splash 1.9.3 families. A vector belongs to a specific checkpoint, layer numbering and intervention site. **Matching width alone is not enough.**
+
+- Tested with 24 learned directions across four families: Qwen4-35B-A3B, Inkling-2-Mini, Qwen3.8-27B and Qwen3.8-Flash-Next.
+- Tested with generated directions on Ornith-1.5-122B (Qwen3.5-122B-A10B family), Qwen3.6-35B-A3B, Flint, Muse-Glimmer-1.5-30B and Mistral 5 Nano (NemoChonk). These checks establish where the operation runs, not a behaviour change you can rely on.
+
+The [installer](install/suggested-models.tsv) suggests these examples. They are not a list of compatible vectors. See [exact checkpoints](dev/benchmarks/steering_models.tsv), [directions and licenses](dev/benchmarks/steering_vectors.tsv) and the [SVEC format](docs/svec.md).
 
 | Model | GGUF example | MLX example |
 | --- | --- | --- |
 | Qwen4-35B-A3B | [`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/main) |
-| Qwen3.8-27B | [`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/main) |
-| Muse-Glimmer-1.5-30B | [`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/main) | [`mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/tree/main) |
-| Qwen3.6-35B-A3B | [`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit/tree/main) |
-| Qwen3.5-122B-A10B (including Ornith-1.5-122B) | [`unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) | [`ornith-ai/Ornith-1.5-122B-MLX-4bit`](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit/tree/main) |
 | Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
-| Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
+| Muse-Glimmer-1.5-30B | [`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/main) | [`mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit/tree/main) |
+| Mistral-5-Nano | [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/main) | [`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](https://huggingface.co/mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
-## Validation and limits
+## Performance
 
-Check the model table and REST examples in the project environment without starting the server or loading weights:
+On one M5 Pro, negative `verbosity` shortened all 12 English answers on each of two Qwen4 builds. Median output fell from 306.5 to 120.5 tokens on GGUF UD-IQ4_XS and from 282.5 to 123.5 on MLX 4-bit. Combining two stronger directions sometimes caused repetition. Compare one request at a time: batching can change even an unsteered neighbour’s output.
 
-```sh
-.venv/bin/python -B -m unittest dev.tests.install.test_suggested_models dev.tests.tools.test_steering_docs
-```
+Two to eight operations at the same site can share a Metal dispatch. Across 1,260 multi-direction shapes the median per-shape GPU saving was 66.20% **for the operator**, not for token generation. The [end-to-end control](docs/steering-validation.md) showed no clear speedup. See [validation and known failures](docs/validate.md) and [upstream engine benchmarks](docs/performance.md).
 
-Use a Git clone for development: upstream export rules omit tests and benchmarks from source archives. `make check` includes Swift snapshots that can bring windows to the front. For a headless run, use `make check-source check-python check-native-build check-native-cpu check-native-metal`. Run [real-model checks](docs/validate.md) separately, with sufficient free memory. Development hardware: M5 Pro, 24 GB. Other chip generations have not been independently validated here. Start with one direction. Combining vectors can cause repetition or loss of coherence. Answer language does not guarantee reasoning language. No general speedup is claimed.
+## Project
 
-On macOS 27.3.x, Shader Validation can fail at pipeline creation with `expression could not be resolved to a constant at device compile time`. We reproduced this for `gguf_matrix_a_m16` on both stock Splash 1.9.2 and this fork. Follow [upstream validation guidance](docs/validate.md): run `make -j1 check-native-metal METAL_TEST_ENV=` separately on an idle Mac. That run does **not** validate the shaders. Keep the steering-specific validation as a separate check:
+[Documentation](docs/README.md) · [Control API schema](docs/steering.openapi.json) · [Fork issues](https://github.com/ifndevsol/splash-steering/issues) · [Contributing](CONTRIBUTING.md) · [Upstream README](UPSTREAM.md)
 
-```sh
-MTL_SHADER_VALIDATION=1 build/engine-tests/qwen4-kernels build/splash.metallib steering
-```
+Based on Splash by Inco AI and contributors and [liuzl’s SVEC0001 integration](https://github.com/liuzl/splash/commit/e4ee1998d049b170d5251182aa1b7a92605cee31). AI tools assisted development, testing and writing. No model weights or learned directions are bundled. Those files retain their own licenses.
 
-## Test provenance
-
-[liuzl](https://github.com/incoai/splash/issues/1160) introduced runtime SVEC0001 steering in Splash. We tested conversion with **Cudecnik’s** `ru`, `refusal`, `de` and `verbosity` vectors. SHA-256 matched the pinned manifest and all BF16 payloads matched an independent GGUFReader/NumPy reference. No vectors are redistributed. The Qwen4 UD-IQ4_XS runtime oracle verified ordered operations with `de` and `verbosity` in whole and mixed decode lanes. This tests execution, not response quality.
-
-## Credits and reuse
-
-Retain applicable notices on redistribution. AI tools assisted development, testing and documentation.
-
-- [Splash 1.9.2 — Inco AI and contributors](https://github.com/incoai/splash/tree/1.9.2) · [SVEC0001 / liuzl](https://github.com/liuzl/splash/commit/e4ee1998d049b170d5251182aa1b7a92605cee31) · [Test vectors by Cudecnik](https://huggingface.co/Cudecnik/Qwen4-35B-A3B-steering-matrix/tree/671ab98d43978f1dc621cb91310d75de6c75a3d2) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
-- [gguf-to-svec](https://github.com/ifndevsol/gguf-to-svec) · [M5 Pro benchmarks](https://github.com/ifndevsol/splash-apple-silicon-benchmarks)
-- [ifndevsol](https://github.com/ifndevsol/splash-steering) · [Apache 2.0](LICENSE) · [NOTICE](NOTICE) · [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) · [CITATION.cff](CITATION.cff)
+[Apache-2.0](LICENSE) · [NOTICE](NOTICE) · [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) · [CITATION.cff](CITATION.cff)

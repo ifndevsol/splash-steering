@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // Muse Glimmer's layers behind QwenTarget's interface; its fp32 residual stream stays in buffers.hidden[0].
@@ -35,6 +36,7 @@ private:
   // Norms the token rows in place, after the image rows were written over them.
   void addPrefillBegin(PrefillStep &step) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  [[nodiscard]] std::optional<ops::NextNorm> nextNorm(const PrefillStep &step, uint32_t index) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t) const { return nullptr; }
   void addPrefillExperts(PrefillStep &, uint32_t) const {}
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const;

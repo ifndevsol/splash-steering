@@ -1,4 +1,3 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
 #pragma once
 
 #include "metal/MetalBackend.hpp"
@@ -11,14 +10,6 @@
 #include <vector>
 
 namespace splash::metal {
-
-// Absolute AwakeClock seconds. Adjacent steps can share a buffer. Optional
-// beside (parallel GPU work) and spin (keep-awake) buffers are zero when absent.
-struct HostStepTrace {
-  uint64_t sequence, step;
-  double beforeStart, beforeEnd, pickup, done, afterStart, afterEnd;
-  double besideStart, besideEnd, spinStart, spinEnd;
-};
 
 struct DispatchTiming {
   std::string pipelineName;
@@ -54,9 +45,6 @@ public:
   [[nodiscard]] static bool hasFunction(const MetalBackend &backend, std::string_view name);
   // One, and one more per buffer its event steps add; the queue holds 512.
   [[nodiscard]] static uint64_t lastCommandBuffers(const MetalBackend &backend);
-  // Enable only between submissions. Captures normal buffers, without replay or splitting dispatches.
-  static void traceHostSteps(MetalBackend &backend, bool enabled);
-  [[nodiscard]] static std::vector<HostStepTrace> takeHostSteps(MetalBackend &backend);
   // Runs every dispatch as its own command, synchronously; refuses event steps other than host steps.
   static void setDispatchProfiling(MetalBackend &backend, bool enabled);
   [[nodiscard]] static std::vector<DispatchTiming>

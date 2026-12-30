@@ -1,4 +1,4 @@
-// Modified by the Splash Steering fork (ifndevsol). See NOTICE.
+// Modified for activation steering. See NOTICE.
 #include "ProtocolPeer.hpp"
 #include "TestChecks.hpp"
 #include "Supervision.hpp"
@@ -87,10 +87,8 @@ constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
 constexpr size_t thinkingStart = headTokens + 4;
 constexpr size_t callOpening = thinkingStart + 4;
-constexpr size_t steeringNameBytes = callOpening + 20;
-constexpr size_t steeringProjScale = steeringNameBytes + 4;
-constexpr size_t steeringAddScale = steeringProjScale + 4;
-static_assert(steeringAddScale + 4 == kRequestFixedBytes);
+constexpr size_t steeringCount = callOpening + 20;
+static_assert(steeringCount + 4 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -210,6 +208,12 @@ ImageSpan exampleSpan(uint32_t offset, uint64_t digestLo, uint64_t digestHi, uin
   return span;
 }
 
+RequestFrame exampleSteeredRequest() {
+  RequestFrame request = exampleRequest();
+  request.steering = {{"style", 0.25F, -0.5F}, {"语气", -0.125F, 0.03125F}};
+  return request;
+}
+
 RequestFrame exampleImageRequest() {
   RequestFrame request = exampleRequest();
   request.promptTokens = {7, 3, 9};
@@ -277,6 +281,7 @@ const ProtocolLimits &limitsOf(std::string_view name) {
 const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
   static const std::vector<std::pair<std::string, ClientMessage>> messages{
       {"request", exampleRequest()},
+      {"request_steering", exampleSteeredRequest()},
       {"request_image", exampleImageRequest()},
       {"image_pixels", exampleImagePixels()},
       {"request_score", exampleScoreRequest()},
@@ -438,10 +443,8 @@ void testRequestRoundTrip() {
   CHECK(test, roundTrip(progress) == progress);
   RequestFrame video = exampleVideoRequest();
   CHECK(test, roundTrip(video, kVideoLimits) == video);
-  // An odd-length steering name leaves the trailing frame counts unaligned.
-  video.steeringVectorName = "style";
-  video.steeringProjScale = 0.25F;
-  video.steeringAddScale = -0.5F;
+  // Frame counts precede the variable-length records, including odd byte lengths.
+  video.steering = exampleSteeredRequest().steering;
   CHECK(test, roundTrip(video, kVideoLimits) == video);
   for (uint64_t id : {uint64_t{0}, uint64_t{1} << 32, std::numeric_limits<uint64_t>::max()}) {
     CHECK(test, roundTrip(StatusRequestFrame{id}) == StatusRequestFrame{id});
@@ -796,6 +799,9 @@ void testHeaderFailures() {
   badMagic[0] = 'X';
   expect(std::move(badMagic), IssueCode::BadMagic);
 
+  auto stock = valid;
+  storeU16(stock, 4, 21);
+  expect(std::move(stock), IssueCode::UnsupportedVersion);
   auto version = valid;
   storeU16(version, 4, 1);
   expect(std::move(version), IssueCode::UnsupportedVersion);
@@ -869,6 +875,26 @@ void testMalformedPayloadClassification() {
       CHECK(test, decoded.issue->code == code);
     }
   };
+
+  auto badSteering = valid;
+  badSteering[kFrameHeaderBytes + request_offset::steeringCount] = 9;
+  expect(badSteering, IssueCode::LimitExceeded);
+  badSteering[kFrameHeaderBytes + request_offset::steeringCount] = 1;
+  expect(badSteering, IssueCode::InvalidPayloadLength);
+  badSteering = peer::serialize(exampleSteeredRequest());
+  badSteering[kFrameHeaderBytes + request_offset::steeringCount] = 1;
+  expect(badSteering, IssueCode::InvalidPayloadLength);
+  badSteering = peer::serialize(exampleSteeredRequest());
+  badSteering[valid.size()] = 64;
+  expect(badSteering, IssueCode::LimitExceeded);
+  badSteering[valid.size()] = 0;
+  expect(badSteering, IssueCode::InvalidCount);
+  badSteering = peer::serialize(exampleSteeredRequest());
+  badSteering[valid.size() + 12 + 5] = 7; // Six UTF-8 bytes actually follow the last pair of scales.
+  expect(badSteering, IssueCode::InvalidPayloadLength);
+  auto invalidScale = exampleSteeredRequest();
+  invalidScale.steering.back().addScale = std::numeric_limits<float>::infinity();
+  expectRequestIssue(test, invalidScale, IssueCode::InvalidSampling);
 
   auto invalidPriority = valid;
   invalidPriority[kFrameHeaderBytes + request_offset::priority] = 0xff;

@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // A small target loaded from a fixture, with the KV pages and states of `lanes` requests for its runtimes.
@@ -74,11 +75,13 @@ protected:
 
   // One prefill command and one decode step of every lane.
   std::vector<LaneLogits> runLanes(model::Runtime &executor, const std::vector<std::vector<uint32_t>> &prompts,
-                                   uint32_t flags = 0) {
+                                   uint32_t flags = 0, std::span<const SteeringSpec> steering = {}) {
+    require(steering.empty() || steering.size() == prompts.size(), "one steering spec per lane");
     using namespace engine;
     const auto lanes = static_cast<uint32_t>(prompts.size());
     const auto logits = [&](uint32_t lane) {
       const std::span<const float> last = model::RuntimeInstrumentation::lastLogits(executor, lane);
+      require(last.size() >= vocabulary_, "missing target logits");
       return std::vector<float>(last.begin(), last.begin() + vocabulary_);
     };
     std::vector<std::vector<uint32_t>> tables;
@@ -92,6 +95,7 @@ protected:
       request.prompt = prompts[lane];
       request.maxNewTokens = 2;
       request.flags = flags;
+      if (!steering.empty()) request.steering = steering[lane];
       executor.beginColdRequest(request.modelView(), lane);
       const auto rows = static_cast<uint32_t>(prompts[lane].size());
       prefill.items.push_back({request.id, rows, 0});
@@ -104,7 +108,8 @@ protected:
     const std::vector<ModelStepResult> prefilled = executor.prefill(prefill, items);
     require(prefilled.size() == lanes, "a prefill of several sequences returned another count of results");
     for (uint32_t lane = 0; lane < lanes; ++lane) {
-      require(prefilled[lane].failure.empty() && prefilled[lane].firstToken, "a lane's prefill failed");
+      require(prefilled[lane].failure.empty() && prefilled[lane].firstToken,
+              "a lane's prefill failed: " + prefilled[lane].failure);
       result[lane].prompt = logits(lane);
       result[lane].firstToken = *prefilled[lane].firstToken;
     }
