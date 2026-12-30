@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "LinearInputReference.hpp"
 #include "NormReference.hpp"
 #include "metal/MetalBackend.hpp"
@@ -187,6 +188,50 @@ void check(metal::MetalBackend &backend, const Case &c, std::mt19937 &rng) {
     checkOutput(backend, pass.reads[i].to, weighted(pass.reads[i].weights), c.hidden,
                 what + ", read " + std::to_string(i));
   }
+  if (!c.writes && c.reads) {
+    // Re-reading just one sequence must preserve its neighbours, including
+    // those which share a tile with either end of the range.
+    const auto &to = pass.reads.front().to;
+    const auto snapshot = [](const metal::MetalBuffer &b) {
+      return std::string(static_cast<const char *>(b.contents()), b.sizeBytes());
+    };
+    const auto rows = snapshot(to.rows);
+    const auto packed = [&] {
+      return c.layout == LinearInput::Plain ? std::string{} : snapshot(to.scratch.input) + snapshot(to.scratch.sums);
+    };
+    const auto reference = packed();
+    if (!reference.empty()) {
+      std::memset(to.scratch.input.contents(), 0, to.scratch.input.sizeBytes());
+      std::memset(to.scratch.sums.contents(), 0, to.scratch.sums.sizeBytes());
+    }
+    std::memset(to.rows.contents(), 0x5a, to.rows.sizeBytes());
+    const auto replay = [&](uint32_t first, uint32_t count) {
+      metal::CommandGraph slice;
+      pass.readRows = ops::StreamRows{first, count};
+      ops::StreamMix::add(slice, streams, pass, shape, kRows);
+      static_cast<void>(backend.submitCommandAsync(slice.dispatches()).wait());
+    };
+    constexpr uint32_t begin = 5, end = 29;
+    const size_t stride = sizeof(uint16_t) * c.hidden;
+    std::string expected(rows.size(), 0x5a);
+    expected.replace(begin * stride, (end - begin) * stride, rows, begin * stride, (end - begin) * stride);
+    replay(begin, end - begin);
+    require(snapshot(to.rows) == expected, what + ": a read changed an unselected row");
+    replay(0, begin);
+    replay(end, kRows - end);
+    expected.replace(0, kRows * stride, rows, 0, kRows * stride);
+    require(snapshot(to.rows) == expected && packed() == reference, what + ": a sliced read changed the layout");
+    for (const auto range : {ops::StreamRows{0, 0}, ops::StreamRows{1, kRows}, ops::StreamRows{UINT32_MAX, 2}}) {
+      metal::CommandGraph invalid;
+      pass.readRows = range;
+      try {
+        ops::StreamMix::add(invalid, streams, pass, shape, kRows);
+        require(false, "invalid stream range accepted");
+      } catch (const std::invalid_argument &) {
+        require(invalid.dispatches().empty(), "invalid stream range wrote work");
+      }
+    }
+  }
   if (c.layout < LinearInput::Int8Tiles || c.stores) return;
   // Coded alone, a read leaves out its rows and codes them the same.
   ops::StreamOutput &to = pass.reads.front().to;
@@ -236,6 +281,8 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     std::mt19937 rng(311);
     for (const Case &c : {Case{3072, 3, 0, 1, true, LinearInput::Plain, FloatOutput::Float32},
+                          Case{768, 3, 0, 2, true, LinearInput::Table16, FloatOutput::BFloat16},
+                          Case{3072, 3, 0, 1, true, LinearInput::Int8Tiles, FloatOutput::BFloat16},
                           Case{3072, 3, 1, 1, false, LinearInput::Plain, FloatOutput::Float32},
                           Case{3072, 3, 2, 2, true, LinearInput::Plain, FloatOutput::Float32},
                           Case{3072, 3, 2, 1, true, LinearInput::Plain, FloatOutput::BFloat16},

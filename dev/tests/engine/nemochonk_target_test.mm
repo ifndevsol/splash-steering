@@ -1,8 +1,10 @@
+// Modified for activation steering. See NOTICE.
 // NemoChonk's target on a small seeded GGUF of the family, against the fp32 reference forward of the same file
 // (dev/tools/nemochonk_reference.py).
 
 #include "Bfloat16.hpp"
 #include "NemoChonkFixtures.hpp"
+#include "SteeringChecks.hpp"
 #include "TargetHarness.hpp"
 #include "TestBuffers.hpp"
 #include "TestCheckpoint.hpp"
@@ -557,6 +559,7 @@ int main(int argc, char **argv) {
       if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
+      if (bitwise) splash::test::SteeringChecks(loaded.backend, loaded.model).check();
       bitwise ? runBitwise(loaded) : runComparisons(loaded);
       std::printf(failures ? "nemochonk-target: %d failures\n" : "nemochonk-target: passed\n", failures);
       return failures ? 1 : 0;

@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "ops/Vision.hpp"
@@ -142,14 +143,17 @@ struct RuntimeResourcesConfig {
   // Reads the current pressure level; Normal without it.
   std::function<MemoryPressure()> memoryPressure;
   std::function<bool()> cancelled;
+  // Optional SVEC steering vector file paths (--steering-vec).
+  std::vector<std::string> steeringVecPaths;
 };
 
 // The model of a start as its files give it, before any weight loads.
 struct ModelFiles final {
-  // Its loadedBytes with the norms of a split head.
+  // Its loadedBytes includes split head norms and the already resident vectors.
   model::StreamableWeights weights;
   model::QwenTargetGeometry geometry;
   model::LoadedModel target;
+  std::shared_ptr<const model::SteeringBank> steeringBank;
 };
 [[nodiscard]] ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
                                         const std::shared_ptr<model::SsdReaders> &readers);

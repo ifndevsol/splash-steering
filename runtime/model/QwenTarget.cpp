@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "model/QwenTarget.hpp"
 
 #include "model/Flint.hpp"
@@ -10,6 +11,7 @@
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/Steering.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -207,6 +209,9 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
     throw std::invalid_argument("a Qwen decode step's lanes or rows do not match its chunk");
   for (size_t index = 0; index < chunk.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = chunk.sequences[index];
+    const auto &first = chunk.sequences.front().request.steering;
+    if (sequence.request.steering.active() || first.active())
+      step.steering.include(steeringBank_.get(), sequence.request.steering, first);
     // A decode lane's states are the step's.
     if (!step.decode) requirePrefillStates(geometry_, sequence);
     else if (geometry_.stateLayout.auxiliaryBytes && !sequence.auxiliaryIn)
@@ -280,6 +285,64 @@ void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, 
                                  const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
                                  uint32_t laneRows, const metal::MetalBuffer &paths) const {
   ops::PagedAttention::addPathCommit(graph, layout, regions, extentPages, pageTables, committed, laneRows, paths);
+}
+
+uint64_t QwenTarget::steeredLanes(const PrefillStep &step, uint32_t layer, SteeringSite site) const {
+  static_assert(ExecutionLimits::maximumBatchWidth <= 64);
+  if (!step.steering.active(site, layer)) return 0;
+  if (step.sequences.empty() || step.sequences.size() > ExecutionLimits::maximumBatchWidth)
+    throw std::invalid_argument("invalid steering lane count");
+  if (step.steering.uniform) return UINT64_MAX >> (64 - step.sequences.size());
+  uint64_t lanes = 0;
+  for (uint32_t i = 0; i < step.sequences.size(); ++i) {
+    const auto &seq = step.sequences[i];
+    const uint32_t lane = step.decode ? seq.lane : i;
+    if (lane >= step.sequences.size()) throw std::invalid_argument("invalid steering lane");
+    SteeringPlan plan;
+    plan.include(steeringBank_.get(), seq.request.steering, seq.request.steering);
+    if (plan.active(site, layer)) lanes |= uint64_t{1} << lane;
+  }
+  return lanes;
+}
+
+void QwenTarget::addSteering(const PrefillStep &step, uint32_t layer, SteeringSite site,
+                             const metal::MetalBuffer &target, ops::FloatOutput element, uint32_t streams) const {
+  if (!step.steering.active(site, layer)) return;
+  const bool fp32 = element == ops::FloatOutput::Float32;
+  const auto resolve = [&](const SteeringSpec &spec) {
+    metal::InlineVector<ops::Steering::Direction, kSvecMaxVectors> directions;
+    for (const auto &op : spec.operations()) {
+      auto dir = steeringBank_->layerBuffer(static_cast<uint32_t>(op.vectorId), layer, site);
+      if (!dir) continue;
+      if (steeringBank_->layout().hiddenSize != geometry_.hiddenSize)
+        throw std::invalid_argument("steering vector hidden size does not match model");
+      directions.push_back({std::move(dir), op.projScale, op.addScale});
+    }
+    return directions;
+  };
+  if (step.steering.uniform) {
+    const auto directions = resolve(step.sequences.front().request.steering);
+    ops::Steering::addSequence(step.graph, target, directions, step.outputRows() * streams, geometry_.hiddenSize, fp32);
+    return;
+  }
+
+  for (size_t i = 0; i < step.sequences.size(); ++i) {
+    const auto &seq = step.sequences[i];
+    const auto directions = resolve(seq.request.steering);
+    if (directions.empty()) continue;
+    if (step.decode) {
+      ops::Steering::addSequence(step.graph, target, directions, step.decode->step.laneCap,
+                                 geometry_.hiddenSize, fp32, ops::Steering::Lane{step.buffers.laneRows, seq.lane, streams});
+    } else if (seq.rows > 0) {
+      // The last layer can compact to one output per sequence.
+      const uint32_t begin = step.readRows.empty() ? seq.rowBegin : static_cast<uint32_t>(i);
+      const uint32_t count = step.readRows.empty() ? seq.rows : 1u;
+      auto slice = fp32 ? rowsOf<float>(target, begin * streams, count * streams, geometry_.hiddenSize)
+                        : rowsOf<uint16_t>(target, begin * streams, count * streams, geometry_.hiddenSize);
+      ops::Steering::addSequence(step.graph, std::move(slice), directions, count * streams,
+                                 geometry_.hiddenSize, fp32);
+    }
+  }
 }
 
 void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index, bool whole) const {
@@ -588,17 +651,32 @@ private:
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
     planOutputRows(step, index);
+    // Keep the fused output projection (including its original rounding) for
+    // inactive lanes. For the other lanes, defer just the skip connection.
+    // The alternate hidden buffer is free until the FFN writes its result.
+    const uint64_t lanes = steeredLanes(step, index, SteeringSite::Mixer);
+    const auto &spare = b.hidden[(index & 1) ^ 1];
+    using Residual = ops::Steering::Residual;
+    const auto skip = [&](const metal::MetalBuffer &to, Residual action) {
+      ops::Steering::addMixerResidual(step.graph, input, to, b.laneRows, step.layoutRows(), geometry_.hiddenSize,
+                                      lanes, action);
+    };
+    if (lanes) skip(spare, Residual::Stage);
     const metal::MetalBuffer residual = std::visit(
         [&](const auto &mixer) {
           const ops::PreparedInput normalized = ops::Normalization::addRms(
               step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
               linear(step).plan(mixer.inputProjection, step.rows).input());
-          const BlockOutput block{mixerOutput(b, mixer), input};
+          const BlockOutput block{mixerOutput(b, mixer), lanes ? spare : input};
           addPrefillMixer(step, mixer, normalized, block);
           return block.rows;
         },
         layer.mixer);
-    addPrefillFfn(step, index, layer, residual, step.readRows.empty() ? b.hidden[(index & 1) ^ 1] : input);
+    if (lanes) {
+      addSteering(step, index, SteeringSite::Mixer, residual, ops::FloatOutput::BFloat16);
+      skip(residual, step.readRows.empty() ? Residual::Join : Residual::JoinLast);
+    }
+    addPrefillFfn(step, index, layer, residual, step.readRows.empty() ? spare : input);
   }
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const { return qwenMoeBlock(weights_.layers[index]); }
   void addPrefillExperts(PrefillStep &step, uint32_t index) const {
@@ -606,6 +684,8 @@ private:
   }
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
     const QwenTargetPrefillBuffers &b = step.buffers;
+    const auto &residual = b.hidden[(index & 1) ^ (step.readRows.empty() ? 1 : 0)];
+    addSteering(step, index, SteeringSite::Residual, residual, geometry_.residualElement());
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
   }

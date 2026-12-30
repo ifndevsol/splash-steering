@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "Model.hpp"
@@ -5,6 +6,7 @@
 #include "RopeScaling.hpp"
 #include "SpilledKvReads.hpp"
 #include "StateLayout.hpp"
+#include "SteeringSvec.hpp"
 #include "WeightStore.hpp"
 #include "ops/GDN.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -23,6 +25,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -219,6 +222,7 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  SteeringSpec steering{};
 };
 
 // Chunk rows whose embeddings an image gives in place of its placeholder tokens.
@@ -252,6 +256,14 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+
+  // Decode gets its rows from the layout, but still needs each lane's steering.
+  static QwenTargetPrefillSequence forDecode(uint32_t lane, SteeringSpec steering, kv::ChunkedPrefillParams chunk,
+                                             std::span<const metal::MetalBuffer> pages, metal::MetalBuffer index,
+                                             metal::MetalBuffer auxiliary) {
+    return {.lane = lane, .request = {.steering = steering}, .chunk = chunk, .pageTables = pages,
+            .indexTable = std::move(index), .auxiliaryIn = std::move(auxiliary)};
+  }
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -476,6 +488,10 @@ public:
   // For tests: the table rows that a lane's rows of the last step read, in row order.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 
+  void setSteeringBank(std::shared_ptr<const SteeringBank> bank) noexcept {
+    steeringBank_ = std::move(bank);
+  }
+
 protected:
   // The table that the rows' embeddings are gathered from, by what this leaves in `tokens`; `written`: the host has
   // written these, else the command's work before.
@@ -492,6 +508,7 @@ protected:
     uint32_t rows;
     std::span<const SplashKvLayer> kvLayers;
     SpilledKvReads &spilled;
+    SteeringPlan steering{};
     // The command's one chunk, and whether each chunk keeps its branches and its table's rows.
     bool alone = false, ownScratch = false;
     // In sequence order; the page tables have one lane table per page of a block.
@@ -722,6 +739,10 @@ protected:
   // Gathers the read rows into `gathered`, by default the normalized rows, which the input projection has read.
   [[nodiscard]] metal::MetalBuffer addReadResidual(const PrefillStep &step, metal::MetalBuffer rows,
                                                    metal::MetalBuffer gathered = {}) const;
+  [[nodiscard]] uint64_t steeredLanes(const PrefillStep &step, uint32_t layer, SteeringSite site) const;
+  // Called on the rows a site has just written, before scattering read rows or capturing the draft's input.
+  void addSteering(const PrefillStep &step, uint32_t layer, SteeringSite site, const metal::MetalBuffer &target,
+                   ops::FloatOutput element, uint32_t streams = 1) const;
   // Moves the read rows to the front, and addReadRows moves them back; both may work in place.
   void addReadGather(const PrefillStep &step, const metal::MetalBuffer &rows, const metal::MetalBuffer &gathered,
                      uint32_t width, ops::FloatOutput element) const;
@@ -745,6 +766,7 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  std::shared_ptr<const SteeringBank> steeringBank_;
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

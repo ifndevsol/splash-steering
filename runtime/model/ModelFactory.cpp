@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
@@ -7,6 +8,7 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
+#include "model/SteeringSvec.hpp"
 #include "model/VisionLoader.hpp"
 #include "StderrLine.hpp"
 
@@ -126,6 +128,9 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   result.descriptor = descriptor;
   if (!result.descriptor.valid())
     throw std::invalid_argument("model descriptor is invalid");
+  if (options.steeringBank && options.steeringBank->layout() != descriptor.steeringLayout())
+    throw std::invalid_argument("steering bank was prepared for a different model layout");
+  result.steeringBank = options.steeringBank;
   result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
   WeightImages &images = *result.images;
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA

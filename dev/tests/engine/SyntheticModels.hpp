@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // Small models whose weights load, which the runtime plans and starts as it
@@ -16,6 +17,7 @@
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
+#include "model/Qwen4Loop.hpp"
 #include "ops/Vision.hpp"
 
 #include <array>
@@ -133,12 +135,14 @@ inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const 
 }
 
 // A Qwen3.8-Flash-Next model under root whose weights load, whose K/V spills: its family's heads, but a hidden state of
-// 256, eight layers and a PLE table of `pleRows` rows; no vision tower.
+// 256, eight layers and a PLE table of `pleRows` rows; no vision tower. A nonzero
+// fixture executes the hyper-connection kernels, which require the family width.
 inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, const std::filesystem::path &root,
-                                                      uint64_t pleRows = gguf_fixtures::kPleTableRows) {
-  model::Qwen4ExpLayout target;
+                                                      uint64_t pleRows = gguf_fixtures::kPleTableRows,
+                                                      SyntheticFill fill = SyntheticFill::Zeros,
+                                                      model::Qwen4ExpLayout target = {}) {
   target.layers = 8;
-  target.hiddenSize = 256;
+  if (fill == SyntheticFill::Zeros) target.hiddenSize = 256;
   target.vocabularySize = 256;
   target.fullAttentionPeriod = 2;
   target.maskToken = 252;
@@ -148,7 +152,7 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   target.narrowDraftVocabulary = {};
   target.pleEosToken = 250;
   target.pleImageToken = 253;
-  target.experts = 4;
+  target.experts = fill == SyntheticFill::Zeros ? 4 : 8;
   target.expertsPerToken = 2;
   target.expertIntermediateSize = 256;
   target.pleLayer = 0;
@@ -170,9 +174,25 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   keys.push_back(test::gguf::int32ArrayKey(ple + "head_vocab_sizes", rows));
   keys.push_back(test::gguf::uint32Key(ple + "eos_token_id", target.pleEosToken));
   std::filesystem::create_directories(root / "target");
-  test::writeFile(root / "target" / "model.gguf",
-                  test::gguf::file(keys, gguf_fixtures::targetTensors(target, types, pleRows)));
-  constexpr std::array<uint32_t, 4> draftReads{1, 3, 5, 7};
+  auto tensors = gguf_fixtures::targetTensors(target, types, pleRows);
+  if (fill == SyntheticFill::Hashed) {
+    gguf_fixtures::randomize(tensors, 31);
+    // The image fixtures exercise the entire finite FP16 scale range. A
+    // forward pass needs bounded weights; keep the codes, set d = 2^-12.
+    for (auto &tensor : tensors) {
+      // GGUF ssm_a stores negative decay coefficients, not A_log.
+      if (tensor.name.ends_with(".ssm_a"))
+        for (size_t i = 3; i < tensor.data.size(); i += 4) tensor.data[i] |= 0x80;
+      if (tensor.type != gguf_fixtures::kQ8_0) continue;
+      const uint32_t block = model::ggmlTypeTraits(tensor.type)->blockBytes;
+      for (size_t i = 0; i < tensor.data.size(); i += block) {
+        tensor.data[i] = 0;
+        tensor.data[i + 1] = 0x0c;
+      }
+    }
+  }
+  test::writeFile(root / "target" / "model.gguf", test::gguf::file(keys, tensors));
+  const std::array<uint32_t, 4> draftReads{1, 3, 5, target.draftReadableLayers() - 1};
   const model::DFlashDraftLayout draft =
       model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads, {},
                          target.rmsEpsilon);
@@ -189,6 +209,32 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
     return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
   };
   return config;
+}
+
+// Repeat weights 2 and 3, with a mixer on the second application of layer 3.
+inline void writeFlashNextLoop(const std::filesystem::path &root, const model::Qwen4ExpLayout &t,
+                               SyntheticFill fill = SyntheticFill::Zeros) {
+  const uint64_t streams = t.hyperConnections, hidden = t.hiddenSize, width = t.streamWidth(), rank = 8;
+  std::vector<test::SyntheticTensor> loop;
+  for (const std::string name : {"workspace_entry.norm_s.weight", "workspace_entry.norm_a.weight",
+                                 "mixer.3.norm.weight", "pass.1.workspace_entry.gs_tanh",
+                                 "pass.1.workspace_entry.gm_tanh", "pass.1.mixer.3.one_plus_dkappa_tanh",
+                                 "pass.1.mixer.3.gamma_tanh"})
+    loop.push_back({name, "F32", {streams, hidden}});
+  // Its projections as the release stores them, [inputs][outputs].
+  for (const auto &[name, inputs, outputs] : std::initializer_list<std::tuple<std::string, uint64_t, uint64_t>>{
+           {"workspace_entry.entry_a_t", 2 * width, rank},
+           {"workspace_entry.entry_b_t", rank, width},
+           {"mixer.3.mix_a_t", width, rank},
+           {"mixer.3.mix_b_t", rank, width}})
+    loop.push_back({name, "BF16", {inputs, outputs}});
+  test::writeSyntheticShard(root / "loop" / model::kLoopAdapterWeights, loop, fill);
+  test::writeFile(root / "loop" / model::kLoopAdapterManifest,
+                  R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": 2, "core_start": 2, "core_end": 4,)"
+                  R"( "hc_count": )" + std::to_string(streams) + R"(, "hidden_size": )" + std::to_string(hidden) +
+                      R"(, "mixer_layers": [3], "mixer_source": "core_exit", "s_hat_mode": "rms_match",)"
+                      R"( "delta_rms_match": true, "sushi_compat": false, "coda_lora_layers": 0,)"
+                      R"( "loop_cd_omega": 0.0, "has_dflash_bridges": false})");
 }
 
 // A Muse Glimmer model under root whose weights load: its family's heads and window, but a hidden state of 2048 and

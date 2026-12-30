@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "ops/Vision.hpp"
@@ -56,6 +57,7 @@ struct ModelLoadOptions final {
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   VerifyRows verifyRows = VerifyRows::Auto;
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  std::shared_ptr<const SteeringBank> steeringBank;
 };
 
 struct LoadedModel final {
@@ -66,6 +68,7 @@ struct LoadedModel final {
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
+  std::shared_ptr<const SteeringBank> steeringBank;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;
@@ -85,9 +88,8 @@ struct LoadedModel final {
     return descriptor.capabilities.maximumContextTokens;
   }
   [[nodiscard]] uint64_t targetActualAllocatedBytes() const noexcept {
-    return std::visit([](const auto &weights) {
-      return weights.actualAllocatedBytes;
-    }, target);
+    const auto bytes = std::visit([](const auto &weights) { return weights.actualAllocatedBytes; }, target);
+    return bytes && steeringBank ? bytes + steeringBank->allocatedBytes() : bytes;
   }
   [[nodiscard]] const std::string &targetManifestFingerprint() const noexcept {
     return std::visit([](const auto &weights) -> const std::string & {

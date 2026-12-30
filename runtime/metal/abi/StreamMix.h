@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // Parameters of the kernels that mix a row's residual streams by learned constants (ops/StreamMix.hpp).
@@ -30,7 +31,7 @@ struct StreamMixParams {
   float gain[STREAM_MIX_BRANCHES][STREAM_MIX_MAXIMUM_STREAMS];
   float read[STREAM_MIX_BRANCHES][STREAM_MIX_MAXIMUM_STREAMS];
   // Of the int8 rows: the rows their buffers hold, and the inputs a scale covers.
-  uint32_t storage_rows, scale_inputs[STREAM_MIX_BRANCHES];
+  uint32_t storage_rows, scale_inputs[STREAM_MIX_BRANCHES], first_row;
 };
 
-static_assert(sizeof(StreamMixParams) == 92, "stream mix parameters are 92 bytes on both sides");
+static_assert(sizeof(StreamMixParams) == 96, "stream mix parameters are 96 bytes on both sides");

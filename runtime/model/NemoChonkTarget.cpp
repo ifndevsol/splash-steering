@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "model/NemoChonkTarget.hpp"
 
 #include "model/SparseRowStore.hpp"
@@ -137,6 +138,37 @@ ops::StreamPass NemoChonkTarget::mixBefore(const PrefillStep &step, uint32_t blo
   return pass;
 }
 
+std::array<ops::PreparedInput, 2> NemoChonkTarget::addMix(const PrefillStep &step, uint32_t block,
+                                                         ops::StreamPass pass) const {
+  const auto shape = streamShape(step);
+  const auto &streams = step.scratch.streams;
+  const auto mix = [&] { return ops::StreamMix::add(step.graph, streams, pass, shape, step.outputRows()); };
+  if (!block || !step.steering.active(SteeringSite::Residual, block - 1)) return mix();
+  const auto steer = [&] { addSteering(step, block - 1, SteeringSite::Residual, streams, shape.element, shape.streams); };
+  if (step.steering.uniform || step.decode) {
+    auto reads = std::exchange(pass.reads, {});
+    mix();
+    steer();
+    pass.writes.clear();
+    pass.reads = std::move(reads);
+    return mix();
+  }
+  // In prefill, a fused read sees the FP32 sum *before* the BF16 stream
+  // store. Splitting every row would change even requests with no steering.
+  // Keep the fused reads and replace only those affected at this layer.
+  const auto prepared = mix();
+  steer();
+  pass.writes.clear();
+  const uint64_t lanes = steeredLanes(step, block - 1, SteeringSite::Residual);
+  for (uint32_t i = 0; i < step.sequences.size(); ++i) {
+    if (!(lanes & (uint64_t{1} << i))) continue;
+    const auto &seq = step.sequences[i];
+    pass.readRows = step.readRows.empty() ? ops::StreamRows{seq.rowBegin, seq.rows} : ops::StreamRows{i, 1};
+    mix();
+  }
+  return prepared;
+}
+
 void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
   const NemoChonkLayerWeights &layer = weights_.layers[block];
   const Factors &factors = factors_[block];
@@ -144,12 +176,6 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
   const NemoChonkScratch &s = step.scratch;
   const ops::Linear &linear = this->linear(step);
   const auto input = [&](const ops::Projection &projection) { return linear.plan(projection, step.rows).input(); };
-  // The draft reads the readout of the rows it captures. Attention and a mixture take every row.
-  planOutputRows(step, block,
-                 layer.mixture || std::holds_alternative<NemoChonkAttentionWeights>(layer.mixer) ||
-                     std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &sequence) {
-                       return !sequence.captures.empty();
-                     }));
   ops::StreamPass pass = mixBefore(step, block);
   // The mixer's projection finds its table only where nothing else is projected before it.
   const ops::LinearInput mixerInput =
@@ -160,8 +186,13 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
   if (const auto &mixture = layer.mixture)
     pass.reads.push_back(
         {factors.mixtureRead, {mixture->norm, s.routerInput, b.linearScratch, input(mixture->latentDown)}});
-  const std::array<ops::PreparedInput, 2> prepared =
-      ops::StreamMix::add(step.graph, s.streams, pass, streamShape(step), step.rows);
+  const auto prepared = addMix(step, block, std::move(pass));
+  // The draft reads the readout of the rows it captures. Attention and a mixture take every row.
+  planOutputRows(step, block,
+                 layer.mixture || std::holds_alternative<NemoChonkAttentionWeights>(layer.mixer) ||
+                     std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &sequence) {
+                       return !sequence.captures.empty();
+                     }));
   step.normalized = prepared[0];
   addDraftCapture(step, block, b.normalized);
   if (layer.mixture)
@@ -194,6 +225,7 @@ void NemoChonkTarget::addPrefillBeside(PrefillStep &step, uint32_t block) const 
   const NemoChonkScratch &s = step.scratch;
   const ops::Linear &linear = this->linear(step);
   std::visit([&](const auto &mixer) { addMixer(step, mixer); }, layer.mixer);
+  addSteering(step, block, SteeringSite::Mixer, s.mixerOutput, ops::FloatOutput::BFloat16);
   // The mixer wrote its read rows alone, from row 0 on.
   const uint32_t rows = step.outputRows();
   const ops::StreamShape streams = streamShape(step);
@@ -243,8 +275,7 @@ metal::MetalBuffer NemoChonkTarget::addPrefillEnd(PrefillStep &step) const {
   pass.reads.push_back({readout_,
                         {weights_.finalNorm, output, b.linearScratch,
                          d ? linear(step).plan(vocabularyProjection(), step.rows).input() : ops::LinearInput::Plain}});
-  const ops::PreparedInput prepared =
-      ops::StreamMix::add(step.graph, step.scratch.streams, pass, streamShape(step), step.outputRows())[0];
+  const auto prepared = addMix(step, geometry_.layers, std::move(pass))[0];
   addReadRows(step, output, output);
   addDraftCapture(step, geometry_.layers, output);
   if (d) addHead(step.graph, linear(step), output, d->logits, step.rows, b.linearScratch, prepared, d->ranks);

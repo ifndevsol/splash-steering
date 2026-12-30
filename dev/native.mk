@@ -74,6 +74,8 @@ $(METAL_TEST_ENV) $T/gguf-moe-sigmoid $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-ungated $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/expert-store $(LIB)
+$(METAL_TEST_ENV) $T/steering-svec $(LIB)
+$T/steering-target $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
 $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
@@ -259,6 +261,10 @@ $T/gguf-moe-ungated: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_IN
 	-DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized -DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false \
 	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=3.16f -DGGUF_MOE_ACTIVATION=ClampedSquare
 $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
+$T/steering-svec $T/steering-target $T/inkling2-target $T/muse-glimmer-target $T/nemochonk-target: ENGINE_LINKFLAGS += -lz
+$T/steering-target: dev/tests/engine/steering_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
+	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
+$T/steering-svec: dev/tests/engine/steering_svec_test.cpp $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)

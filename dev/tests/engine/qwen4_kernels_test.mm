@@ -8,6 +8,7 @@
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen4Exp.hpp"
 #include "../../../runtime/model/Qwen4Steps.hpp"
+#include "../../../runtime/model/QwenTarget.hpp"
 #include "../../../runtime/model/SparseRowStore.hpp"
 #include "../../../runtime/ops/BlockIndexer.hpp"
 #include "../../../runtime/ops/Embedding.hpp"
@@ -67,6 +68,19 @@ int failures = 0;
 void check(bool ok, const std::string &what) {
   std::cout << what << (ok ? " ok" : " FAIL") << '\n';
   if (!ok) ++failures;
+}
+
+void decodeSteeringTest() {
+  const std::array<splash::SteeringSpec, 3> specs{{{0, 1.0F, 0.0F}, {}, {2, 0.0F, -0.25F}}};
+  std::array<model::QwenTargetPrefillSequence, 3> lanes{};
+  for (uint32_t round = 0; round < specs.size(); ++round) {
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+      lanes[lane] = model::QwenTargetPrefillSequence::forDecode(lane, specs[(lane + round) % specs.size()],
+                                                               {}, {}, {}, {});
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+      check(lanes[lane].lane == lane && lanes[lane].request.steering == specs[(lane + round) % specs.size()],
+            "decode preserves per-lane steering across reuse");
+  }
 }
 
 uint16_t bf16(float v) {
@@ -3223,6 +3237,7 @@ int main(int argc, const char *argv[]) {
       const bool steeringOnly = argc == 3 && std::string(argv[2]) == "steering";
       if (argc != 2 && !bitwise && !steeringOnly)
         throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|steering]");
+      decodeSteeringTest();
       MetalBackend backend(argv[1]);
       steeringExtentTest(backend);
       steeringGeometryTest(backend);

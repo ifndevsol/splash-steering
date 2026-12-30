@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "engine/RuntimeResources.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
@@ -572,6 +573,8 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
        .lanes = config.lanes});
   files.geometry = model::targetGeometry(files.target);
   files.weights.loadedBytes += files.geometry.headNormBytes;
+  files.steeringBank = model::SteeringBank::open(backend, config.steeringVecPaths, config.model.steeringLayout());
+  if (files.steeringBank) files.weights.loadedBytes += files.steeringBank->allocatedBytes();
   return files;
 }
 
@@ -856,7 +859,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       fewerStores =
           streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, 0).plan.value_or(stores);
     // Fail before loading what macOS cannot make room for; the guard keeps checking as residency grows.
-    admitMetalOperation(weights.targetWeightsBytes + weights.draftWeightsBytes);
+    // The planner counts the bank as target weights. Its allocation already
+    // reduced available memory; admit only the bytes still to load.
+    const uint64_t held = files.steeringBank ? files.steeringBank->allocatedBytes() : 0;
+    admitMetalOperation(weights.targetWeightsBytes + weights.draftWeightsBytes - held);
   } catch (const RuntimeResourcesError &) {
     throw;
   } catch (const metal::MetalAllocationError &error) {
@@ -882,7 +888,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .readers = readers,
                                .weights = config.weights,
                                .verifyRows = config.verifyRows,
-                               .lanes = config.lanes});
+                               .lanes = config.lanes,
+                               .steeringBank = std::move(files.steeringBank)});
     requireLoadedModel(loaded);
     const std::chrono::duration<double> loading = AwakeClock::now() - started;
     logLine("Weights loaded in ", std::fixed, std::setprecision(2), loading.count(), " s.");

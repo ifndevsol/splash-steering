@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // A block's writes wait for the next block's mix, which adds them to the streams and reads its mixer's input. In a
@@ -8,6 +9,7 @@
 #include "model/QwenTarget.hpp"
 #include "ops/StreamMix.hpp"
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -74,6 +76,8 @@ private:
 
   // A mix with the writes of the block before `block`, without reads.
   [[nodiscard]] ops::StreamPass mixBefore(const PrefillStep &step, uint32_t block) const;
+  [[nodiscard]] std::array<ops::PreparedInput, 2> addMix(const PrefillStep &step, uint32_t block,
+                                                        ops::StreamPass pass) const;
   void addMixer(PrefillStep &step, const NemoChonkDeltaWeights &mixer) const;
   void addMixer(PrefillStep &step, const NemoChonkAttentionWeights &mixer) const;
   void addMixerInput(PrefillStep &step, const ops::Projection &projection, const metal::MetalBuffer &packed) const;

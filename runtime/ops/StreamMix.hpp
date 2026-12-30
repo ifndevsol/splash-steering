@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // A residual of several streams with learned constants: h_s = keep_s h_s + sum_i gain_is u_i, then weighted sums of the
@@ -10,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace splash::ops {
@@ -40,12 +42,18 @@ struct StreamRead final {
   StreamOutput to;
 };
 
+struct StreamRows final {
+  uint32_t first, count;
+};
+
 // At most two writes and two reads. Unless it `stores` them, a pass's writes only reach its reads.
 struct StreamPass final {
   StreamFactors keep{1.0F, 1.0F, 1.0F, 1.0F};
   std::vector<StreamWrite> writes{};
   std::vector<StreamRead> reads{};
   bool stores = true;
+  // Re-read a range in place; tables keep their original row indices and stride.
+  std::optional<StreamRows> readRows{};
 };
 
 struct StreamMix final {

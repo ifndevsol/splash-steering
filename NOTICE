@@ -5,3 +5,25 @@ Based on work from the Splash ecosystem (Apache License 2.0):
 Splash, Inco AI and contributors: https://github.com/incoai/splash
 SVEC0001 integration by liuzl:
 https://github.com/liuzl/splash/commit/e4ee1998d049b170d5251182aa1b7a92605cee31
+
+Reference data used for testing (not bundled or licensed by this project):
+- Cudecnik (CC BY 4.0): Qwen4-35B-A3B, Inkling-2-Mini,
+  Qwen3.8-27B and Qwen3.8-Flash-Next steering matrices.
+  https://huggingface.co/Cudecnik
+  https://creativecommons.org/licenses/by/4.0/
+- eelgaev (Apache-2.0), Qwen4 short-answer control vector:
+  https://huggingface.co/eelgaev/Qwen4-35B-A3B-Short-Answers-Control-Vector
+  Reference branch placement in Legion (no source bundled):
+  https://github.com/eelgaev/Legion/blob/e3d3df1723cd908d81148e2d5350457321399ec0/src/model/qwen4.rs#L2183-L2216
+- MonumentalSystems (Apache-2.0), Flash-Next control vectors:
+  https://huggingface.co/MonumentalSystems/Qwen3.8-Flash-Next-control-vectors
+- kmewhort (separate non-commercial terms), Proser:
+  https://huggingface.co/kmewhort/proser-adapters
+
+Local conversion selects layers and sites, rounds F32 to BF16, and writes
+SVEC0001 or experimental SVEC0002. For both branches the same direction is
+stored twice. See dev/benchmarks/steering_vectors.tsv for repositories,
+revisions, file names and checksums, and steering_models.tsv for checkpoints.
+Consult each source for its terms before downloading or using the data.
+
+See THIRD_PARTY_NOTICES for bundled upstream components.

@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "model/Inkling2LoopTarget.hpp"
 
 #include "model/Inkling2Loop.hpp"
@@ -150,6 +151,9 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
   // Drafts read the rows passed into an application, not the mixes its norms read of them.
   addDraftCapture(step, application, input);
   addAttention(step, application, addMixerInputs(step, application, input));
+  // Both the prompt convolution and its fused decode path must see the same
+  // projected branch, including what they retain for the next token.
+  addSteering(step, application, SteeringSite::Mixer, b.attentionOutput, ops::FloatOutput::BFloat16);
   const ops::ShortConvBuffers convolution{.input = b.attentionOutput,
                                           .taps = layer.mixer.outputConvolution,
                                           .residual = schedule_.boundary(application) ? metal::MetalBuffer{} : input,
@@ -369,6 +373,11 @@ void Inkling2LoopTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t applicat
   if (!step.decode)
     addPromptConvolution(step, application, Inkling2LoopConvolution::Ffn, ffnConvolution(step, application),
                          ops::ShortConvOutput::RoundedSum);
+  // Number applications, not reused weight rows. Decode already convolved in
+  // the expert combine; a prompt has just written the same rounded output.
+  if (step.steering.active(SteeringSite::Residual, application))
+    addSteering(step, application, SteeringSite::Residual, rows(step, schedule_.output(application)),
+                ops::FloatOutput::BFloat16);
 }
 
 // Every row of a decode step, a prompt chunk's captured rows (forEachPrefillCapture).

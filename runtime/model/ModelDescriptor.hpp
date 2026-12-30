@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "DFlashDraft.hpp"
@@ -12,6 +13,7 @@
 #include "Qwen4Exp.hpp"
 #include "RopeScaling.hpp"
 #include "SafetensorsCheckpoint.hpp"
+#include "SteeringSvec.hpp"
 #include "ops/Vision.hpp"
 
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -80,6 +83,33 @@ struct ModelDescriptor final {
   RopeScaling ropeScaling;
   std::optional<std::filesystem::path> loopAdapter;
   std::optional<LoraAdapterLayout> lora;
+
+  // Opt in by implementation, never by model name or coincident width. New
+  // targets must declare a boundary that their execution graph actually writes.
+  [[nodiscard]] SteeringLayout steeringLayout() const noexcept {
+    return std::visit([](const auto &layout) -> SteeringLayout {
+      using Layout = std::remove_cvref_t<decltype(layout)>;
+      if constexpr (std::is_same_v<Layout, Qwen4ExpLayout>) {
+        const SteeringLayout sites{.layers = layout.layers, .hiddenSize = layout.hiddenSize, .mixer = true,
+                                   .logical = layout.looped(), .ffnBranch = true};
+        if (!layout.looped()) return sites;
+        // A mask bit addresses a logical application, never all passes of a weight.
+        const uint32_t first = layout.loopFirstLayer, end = layout.loopEndLayer;
+        if (layout.layers <= kSvecMaxLayers && first < end && end <= layout.layers &&
+            uint64_t{layout.loopPasses - 1} * (end - first) <= layout.layers - end &&
+            layout.weightLayout().loopFits(first, end, layout.loopPasses, layout.loopMixerLayers))
+          return sites;
+      } else if constexpr (std::is_same_v<Layout, Inkling2LoopLayout>) {
+        return {layout.layers, layout.hiddenSize, true, true};
+      } else if constexpr (std::is_same_v<Layout, MuseGlimmerLayout> || std::is_same_v<Layout, NemoChonkLayout> ||
+                           std::is_same_v<Layout, Qwen3_8Layout> || std::is_same_v<Layout, Qwen3_6MoeLayout> ||
+                           std::is_same_v<Layout, FlintLayout>) {
+        return {layout.layers, layout.hiddenSize, true};
+      }
+      return {};
+    }, target);
+  }
+  [[nodiscard]] bool supportsSteering() const noexcept { return steeringLayout().layers != 0; }
 
   [[nodiscard]] bool hasVision() const noexcept {
     return visionSource != VisionSource::None;

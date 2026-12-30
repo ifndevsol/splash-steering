@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 #include "model/Model.hpp"
@@ -88,11 +89,13 @@ struct EngineRequest final {
   // Set only where a budget caps the thinking.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  SteeringSpec steering{};
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
+            0,            steering};
   }
 };
 

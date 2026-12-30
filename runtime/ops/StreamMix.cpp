@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "ops/StreamMix.hpp"
 
 #include "ops/BufferExtent.hpp"
@@ -47,9 +48,13 @@ std::array<PreparedInput, 2> StreamMix::add(metal::CommandGraph &graph, const me
   if (!count || count > STREAM_MIX_MAXIMUM_STREAMS || pass.writes.size() > STREAM_MIX_BRANCHES ||
       pass.reads.size() > STREAM_MIX_BRANCHES)
     throw std::invalid_argument("no stream mix kernel for the pass");
+  const auto [first, groups] = pass.readRows.value_or(StreamRows{0, rows});
+  if (pass.readRows && (!pass.writes.empty() || pass.reads.empty() || !groups || first >= rows || groups > rows - first))
+    throw std::invalid_argument("invalid stream mix read range");
   const uint64_t values = uint64_t{rows} * hidden;
   requireBytes(streams, values * count * elementBytes(element), "stream mix streams");
   StreamMixParams params{};
+  params.first_row = first;
   std::ranges::copy(pass.keep, params.keep);
   // The streams stand in for what the pass neither writes nor reads.
   metal::BufferList bindings{streams};
@@ -84,7 +89,7 @@ std::array<PreparedInput, 2> StreamMix::add(metal::CommandGraph &graph, const me
                       {STREAM_MIX_CONSTANT_CODES, coded},
                       {STREAM_MIX_CONSTANT_PLAIN, stored}});
   };
-  graph.add(kernel, std::move(bindings), params, {rows, 1, 1}, {STREAM_MIX_THREADS, 1, 1});
+  graph.add(kernel, std::move(bindings), params, {groups, 1, 1}, {STREAM_MIX_THREADS, 1, 1});
   specialize(codes, plain);
   if (codes && graph.preparesAlternates()) {  // fewer rows leave the int8 tile
     graph.alternate(kernel);

@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "model/Qwen4ExpTarget.hpp"
 
 #include "metal/abi/BlockIndexer.h"
@@ -335,6 +336,7 @@ void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
+  if (step.steering.active(SteeringSite::Residual, index)) return false;
   if (!step.decode && (!step.ownScratch || index < step.rangeFirst ||
                        (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
     return false;
@@ -393,6 +395,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+  addSteering(step, index, SteeringSite::Mixer, h.branch, ops::FloatOutput::BFloat16);
   // The mixer wrote its read rows alone, from row 0 on.
   addReadGather(step, h.streams, h.streams, geometry_.streamWidth(), geometry_.hyperStreamElement);
   addReadGather(step, h.weights, h.weights, geometry_.hyperConnections, ops::FloatOutput::Float32);
@@ -475,9 +478,14 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
 
 void Qwen4ExpTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
+  // The next layer may consume a deferred branch. Steer it once here,
+  // after the experts have been combined and before either HC path reads it.
+  addSteering(step, index, SteeringSite::FfnBranch, h.ffnBranch, ops::FloatOutput::BFloat16);
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.ffnBranch, h.ffnWeights, hyperShape(geometry_),
                                      step.outputRows());
+  addSteering(step, index, SteeringSite::Residual, h.streams, geometry_.hyperStreamElement,
+              geometry_.hyperConnections);
   // Drafts that do not read the next mix read the mean of the layer's streams.
   if (geometry_.draftReads == DraftReads::NextMix) return;
   if (step.decode) {

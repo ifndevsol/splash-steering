@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 // LoRA adapters against PEFT's formula y = W x + s B (A x) in fp64: checkpoints as PEFT saves them, attached by the
 // loader and run through the device's plans, for every weight format and module. "negative" checks the checks, with
 // references gone wrong that they must refuse.
@@ -2026,27 +2027,8 @@ void plan(const char *metallib) {
     const test::TemporaryDirectory root("splash-lora-looped");
     const engine::RuntimeResourcesConfig config = test::flashNextConfig(metallib, root.path());
     const auto &t = std::get<model::Qwen4ExpLayout>(config.model.target);
-    const uint64_t streams = t.hyperConnections, hidden = t.hiddenSize, width = t.streamWidth(), rank = 8;
-    std::vector<test::SyntheticTensor> loop;
-    for (const std::string name : {"workspace_entry.norm_s.weight", "workspace_entry.norm_a.weight",
-                                   "mixer.3.norm.weight", "pass.1.workspace_entry.gs_tanh",
-                                   "pass.1.workspace_entry.gm_tanh", "pass.1.mixer.3.one_plus_dkappa_tanh",
-                                   "pass.1.mixer.3.gamma_tanh"})
-      loop.push_back({name, "F32", {streams, hidden}});
-    // Its projections as the release stores them, [inputs][outputs].
-    for (const auto &[name, inputs, outputs] : std::initializer_list<std::tuple<std::string, uint64_t, uint64_t>>{
-             {"workspace_entry.entry_a_t", 2 * width, rank},
-             {"workspace_entry.entry_b_t", rank, width},
-             {"mixer.3.mix_a_t", width, rank},
-             {"mixer.3.mix_b_t", rank, width}})
-      loop.push_back({name, "BF16", {inputs, outputs}});
-    test::writeSyntheticShard(root.path() / "loop" / model::kLoopAdapterWeights, loop);
-    test::writeFile(root.path() / "loop" / model::kLoopAdapterManifest,
-                    R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": 2, "core_start": 2, "core_end": 4,)"
-                    R"( "hc_count": )" + std::to_string(streams) + R"(, "hidden_size": )" + std::to_string(hidden) +
-                        R"(, "mixer_layers": [3], "mixer_source": "core_exit", "s_hat_mode": "rms_match",)"
-                        R"( "delta_rms_match": true, "sushi_compat": false, "coda_lora_layers": 0,)"
-                        R"( "loop_cd_omega": 0.0, "has_dflash_bridges": false})");
+    const uint64_t hidden = t.hiddenSize;
+    test::writeFlashNextLoop(root.path(), t);
     try {
       model::ModelDescriptor looped = model::withLoopAdapter(config.model, root.path() / "loop");
       looped.lora = model::LoraAdapterLayout{16, 2.0f};

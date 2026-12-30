@@ -1,9 +1,11 @@
+// Modified for activation steering. See NOTICE.
 // Inkling-2-Mini's target on a small seeded GGUF in the engine's shapes, against the fp32 reference forward of the
 // same file (dev/tools/inkling2_reference.py).
 
 #include "Bfloat16.hpp"
 #include "Inkling2Fixtures.hpp"
 #include "NoiseReference.hpp"
+#include "SteeringChecks.hpp"
 #include "TargetHarness.hpp"
 #include "TestCheckpoint.hpp"
 #include "model/Inkling2LoopSteps.hpp"
@@ -889,6 +891,12 @@ int main(int argc, char **argv) {
       if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
+      if (bitwise) {
+        splash::test::SteeringChecks checks(loaded.backend, loaded.model);
+        checks.check();
+        // A later application of a shared layer, past the physical weight count.
+        checks.check(loaded.fixture.layout.weightLayers);
+      }
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);
       std::printf(failures ? "inkling2-target: %d failures\n" : "inkling2-target: passed\n", failures);
       return failures ? 1 : 0;

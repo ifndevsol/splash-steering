@@ -1,8 +1,10 @@
+// Modified for activation steering. See NOTICE.
 // Muse Glimmer's target on a small seeded GGUF of the family, against the fp32 reference forward of the same file
 // (dev/tools/muse_glimmer_reference.py).
 
 #include "Bfloat16.hpp"
 #include "MuseGlimmerFixtures.hpp"
+#include "SteeringChecks.hpp"
 #include "TargetHarness.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
@@ -522,6 +524,7 @@ int main(int argc, char **argv) {
       if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
+      if (bitwise) splash::test::SteeringChecks(loaded.backend, loaded.model).check();
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);
       std::printf(failures ? "muse-glimmer-target: %d failures\n" : "muse-glimmer-target: passed\n", failures);
       return failures ? 1 : 0;

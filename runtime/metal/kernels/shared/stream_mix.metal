@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/StreamMix.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
@@ -78,11 +79,12 @@ kernel void stream_mix(device Stream *streams [[buffer(0)]], device const bfloat
                        device float *sums0 [[buffer(6)]], device const packed_float2 *norm1 [[buffer(7)]],
                        device bfloat *rows1 [[buffer(8)]], device bfloat *table1 [[buffer(9)]],
                        device float *sums1 [[buffer(10)]], constant StreamMixParams &p [[buffer(11)]],
-                       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   // A read's own: a thread may still read the first's while another reduces the second's.
   threadgroup float reductions[STREAM_MIX_BRANCHES][STREAM_MIX_THREADS / 32];
   float2 x0[kMostPairs], x1[kMostPairs];
+  const uint row = group + (kWrites ? 0u : p.first_row);
   const ulong first = ulong(row) * (kHidden / 2);
   device vec<Stream, 2> *own = reinterpret_cast<device vec<Stream, 2> *>(streams) + first * kStreams;
   // Every load comes before the first store, so that a row waits for its memory once.

@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #include "AwakeClock.hpp"
 #include "BatchedLanes.hpp"
 #include "ChainRows.hpp"
@@ -22,6 +23,9 @@
 #include "model/KvCopyRead.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/Runtime.hpp"
+#include "model/SteeringSvec.hpp"
+#include "metal/abi/Steering.h"
+#include <initializer_list>
 #include "model/RuntimeArenas.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/Qwen4Steps.hpp"
@@ -7017,6 +7021,147 @@ void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
             << " decode_stop=" << decodeStop << '\n';
 }
 
+// Capture only the decode command. Prefill also dispatches steering and must
+// never satisfy this check. Within a site preserve request order; between
+// sites the execution order is that of the model, not the file.
+void requireDecodeSteering(model::Runtime &executor, metal::MetalBackend &backend,
+                           const model::SteeringBank &bank, std::span<const uint32_t> chat, bool fp32,
+                           uint32_t streams) {
+  using enum model::SteeringSite;
+  constexpr std::array sites{Mixer, FfnBranch, Residual};
+  require(chat.size() >= 40 && bank.size() >= 2 && bank.size() <= model::kSvecMaxVectors,
+          "decode steering needs a chat and two to eight vectors");
+  for (uint32_t slot = 0; slot < bank.size(); ++slot) {
+    bool active = false;
+    for (uint32_t layer = 0; layer < bank.layout().layers; ++layer)
+      for (auto site : sites)
+        if (bank.layerBuffer(slot, layer, site)) active = true;
+    require(active, "steering oracle needs a nonempty mask");
+  }
+  const std::vector<uint32_t> prompt(chat.end() - 40, chat.end());
+  std::array<SteeringSpec, 3> specs{{{0, 1.0F, 0.0F}, {}, {1, 0.0F, 0.125F}}};
+  const std::array<std::vector<uint32_t>, 3> pages{{{36, 37}, {38, 39}, {40, 41}}};
+  const auto run = [&](std::initializer_list<uint32_t> order, uint64_t firstId) {
+    BatchPlan plan;
+    std::vector<ModelBatchItem> items;
+    std::vector<SteeringSpec> expected;
+    for (uint32_t slot = 0; slot < order.size(); ++slot) {
+      auto request = makeRequest(firstId + slot, prompt, 16);
+      request.steering = specs[slot];
+      beginCold(executor, request, slot);
+      requireOpen(prefillChunk(executor, request.id, 0, prompt, pages[slot]), "steering prefill");
+    }
+    // Decode lanes need not have their requests' state slot numbers.
+    for (uint32_t slot : order) {
+      const uint64_t id = firstId + slot;
+      plan.items.push_back({id, 0});
+      items.push_back(withRevision({id, prompt.size(), 0, pages[slot]}));
+      expected.push_back(specs[slot]);
+    }
+    BackendInstrumentation::captureCommands(backend, true);
+    const auto results = executor.decode(plan, items);
+    BackendInstrumentation::captureCommands(backend, false);
+    require(results.size() == items.size(), "steering decode lost a lane");
+    for (const auto &result : results)
+      require(result.failure.empty() && !result.outputTokens.empty(), "steering decode failed");
+    std::array<size_t, 3> seen{};
+    struct Scheduled {
+      SteeringOp op;
+      uint32_t layer;
+      model::SteeringSite site;
+    };
+    std::array<std::vector<Scheduled>, 3> schedule;
+    for (size_t lane = 0; lane < expected.size(); ++lane)
+      for (uint32_t layer = 0; layer < bank.layout().layers; ++layer)
+        for (auto site : sites)
+          for (auto op : expected[lane].operations())
+            if (bank.layerBuffer(op.vectorId, layer, site)) schedule[lane].push_back({op, layer, site});
+    for (const auto &command : BackendInstrumentation::takeCapturedCommands(backend)) {
+      for (const auto &dispatch : command.dispatches) {
+        if (!dispatch.pipelineName.starts_with("steer_")) continue;
+        require(dispatch.bytes.size() == 1 && dispatch.buffers.size() >= 2, "invalid steering bindings");
+        const auto &payload = dispatch.bytes[0];
+        SteeringSequenceParams seq{};
+        const bool wide = dispatch.pipelineName.starts_with("steer_f32_");
+        if (dispatch.pipelineName == (wide ? "steer_f32_sequence" : "steer_bf16_sequence")) {
+          require(payload.sizeBytes == sizeof(seq), "invalid steering sequence payload");
+          std::memcpy(&seq, payload.data, sizeof(seq));
+          require(seq.count >= 2 && seq.count <= kSteeringDirections && dispatch.buffers.size() == 10,
+                  "invalid steering sequence bindings");
+          require((seq.streams == 0) == (expected.size() == 1), "wrong steering sequence layout");
+        } else if (expected.size() == 1) {
+          SteeringParams p{};
+          require(dispatch.pipelineName == (wide ? "steer_f32_rows" : "steer_bf16_rows") && payload.sizeBytes == sizeof(p),
+                  "expected whole-batch steering");
+          std::memcpy(&p, payload.data, sizeof(p));
+          seq.count = 1;
+          seq.hidden = p.hidden;
+          seq.proj[0] = p.proj_scale;
+          seq.add[0] = p.add_scale;
+        } else {
+          SteeringLaneParams p{};
+          require(dispatch.pipelineName == (wide ? "steer_f32_lane_rows" : "steer_bf16_lane_rows") &&
+                      payload.sizeBytes == sizeof(p),
+                  "mixed decode must steer individual lanes");
+          std::memcpy(&p, payload.data, sizeof(p));
+          seq.count = 1;
+          seq.hidden = p.hidden;
+          seq.lane = p.lane;
+          seq.streams = p.streams;
+          seq.proj[0] = p.proj_scale;
+          seq.add[0] = p.add_scale;
+        }
+        const uint32_t lane = seq.lane;
+        require(lane < expected.size() && expected[lane].active(), "steered an inactive decode lane");
+        const auto &ordered = schedule[lane];
+        require(seen[lane] + seq.count <= ordered.size(), "extra steering dispatch");
+        const auto &next = ordered[seen[lane]];
+        require(wide == (fp32 && next.site == Residual), "wrong steering precision");
+        require(seq.hidden == bank.layout().hiddenSize &&
+                    (expected.size() == 1 || seq.streams == (next.site == Residual ? streams : 1)),
+                "wrong steering row shape");
+        for (uint32_t i = 0; i < seq.count; ++i) {
+          const auto [spec, layer, site] = ordered[seen[lane]++];
+          require(seq.proj[i] == spec.projScale && seq.add[i] == spec.addScale, "wrong decode steering scales");
+          require(layer == next.layer && site == next.site &&
+                      bank.layerBuffer(spec.vectorId, layer, site).sameView(dispatch.buffers[i + 1].buffer),
+                  "wrong steering site, layer or order");
+        }
+        require(seq.hidden > kSteeringColumns || seen[lane] == ordered.size() ||
+                    ordered[seen[lane]].layer != next.layer || ordered[seen[lane]].site != next.site,
+                "directions on one site and layer should share a dispatch");
+      }
+    }
+    for (size_t lane = 0; lane < expected.size(); ++lane)
+      require(seen[lane] == schedule[lane].size(), "missing decode steering dispatch");
+    for (const auto &item : items) executor.end(item.requestId);
+  };
+  run({0}, 600);
+  run({1, 2, 0}, 610);
+  run({2, 0, 1}, 620);
+  specs[0].append({1, 0.0F, 0.0727F});
+  run({0}, 630);
+  run({2, 0, 1}, 640);
+  // Keep the original mixed projection/addition cases. Exercise every supplied
+  // slot together in both orders, with coefficients tied to the slot.
+  for (bool reverse : {false, true}) {
+    specs[0] = {};
+    for (size_t i = 0; i < bank.size(); ++i) {
+      const auto slot = static_cast<int32_t>(reverse ? bank.size() - i - 1 : i);
+      specs[0].append({slot, 0.0F, (slot % 2 ? -1.0F : 1.0F) / 64.0F});
+    }
+    run({0}, reverse ? 670 : 650);
+    run({1, 0, 2}, reverse ? 680 : 660);
+  }
+  std::cout << "Verified ordered steering in whole and mixed decode lanes: " << bank.size()
+            << " vectors, forward and reverse\n";
+}
+
+// The runtime's step scratch given back and taken again while it holds no
+// request, as an idle engine's goes with its weights (model::StepScratch),
+// holds what a constructed one's does: a prompt's prefill and first decode
+// cycle select from the same logits, bit for bit, and commit the same tokens.
+
 // A step scratch given back and taken again, as an idle engine's (model::StepScratch), changes no bit.
 void requireStepScratchComesBackWhole(model::Runtime &executor, const metal::MetalBackend &backend,
                                       std::span<const uint32_t> prompt, const std::vector<uint32_t> &pages) {
@@ -7072,16 +7217,22 @@ int main(int argc, char **argv) {
     // --ple-memory and --expert-memory stream the PLE table and the routed experts (tools/LoadOptions.hpp), whose
     // TOKENS line equals the resident ones'.
     model::ModelLoadOptions loadOptions;
+    std::vector<std::string> paths;
     if (argc < 3)
       fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] "
            "[--cached-states int8|exact] "
            "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
            "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
            "[--spill-buffers 1|2] [--images-only | --warmup-eos-only | --prefill-groups-only | --spill-only | "
-           "--siblings-only | --thinking-only]");
+           "--siblings-only | --thinking-only | --steering-only VEC_1 VEC_2 [VEC_3 ... VEC_8]]");
     for (int i = 3; i < argc; ++i) {
       const std::string_view option(argv[i]);
-      if (option == "--images-only") imagesOnly = true;
+      if (option == "--steering-only" && paths.empty()) {
+        while (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--"))
+          paths.emplace_back(argv[++i]);
+        if (paths.size() < 2 || paths.size() > model::kSvecMaxVectors)
+          fail("--steering-only takes two to eight vectors");
+      } else if (option == "--images-only") imagesOnly = true;
       else if (option == "--warmup-eos-only") warmupEosOnly = true;
       else if (option == "--prefill-groups-only") prefillGroupsOnly = true;
       else if (option == "--spill-only") spillOnly = true;
@@ -7143,6 +7294,9 @@ int main(int argc, char **argv) {
         lanes = static_cast<uint32_t>(parsed);
       } else fail("unknown model-runtime-oracle option");
     }
+    const bool steeringOnly = !paths.empty();
+    if (steeringOnly && (imagesOnly || warmupEosOnly || prefillGroupsOnly || spillOnly || siblingsOnly || thinkingOnly))
+      fail("--steering-only cannot be combined with another scope");
     metal::MetalBackend backend(argv[1]);
     if (siblingsOnly) BackendInstrumentation::stageExpertTiles(backend);
     const auto &device = backend.capabilities();
@@ -7153,13 +7307,21 @@ int main(int argc, char **argv) {
     const std::filesystem::path modelRoot(argv[2]);
     const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
     if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format)) fail(*refusal);
+    if (steeringOnly && !std::holds_alternative<model::Qwen4ExpLayout>(descriptor.target))
+      fail("--steering-only requires a Qwen4 hyper-connection target");
     targetTokens = &oracleTokens(descriptor);
     imagePatchPixels = descriptor.capabilities.imagePatchPixels;
     targetPaddingRows =
         std::visit([](const auto &layout) { return layout.vocabularySize - layout.tokens(); }, descriptor.target);
-    // Production guards host headroom at every Metal operation of a load; without that guard the weights must fit in
-    // reclaimable memory first.
+    // Size only the weights still to load. After the guarded bank opens, its buffers have already
+    // reduced the reclaimable memory the oracle waits for below.
     const uint64_t weightBytes = tools::weightBytes(modelRoot, descriptor, loadOptions);
+    if (steeringOnly) {
+      const auto budget = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, 0,
+                                                               device.physicalMemoryBytes);
+      loadOptions.steeringBank =
+          tools::openSteeringBank(backend, paths, descriptor.steeringLayout(), budget, weightBytes);
+    }
     const auto memoryDeadline = AwakeClock::now() + supervision::kStartRetryWindow;
     bool reportedMemoryWait = false;
     while (true) {
@@ -7180,6 +7342,7 @@ int main(int argc, char **argv) {
     loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
     model::LoadedModel model =
         model::loadModel(backend, modelRoot, descriptor, loadOptions);
+    if (steeringOnly) backend.setOperationGuard({});
     if (loadOptions.streamedTableBytes)
       std::cout << "ple_memory=" << (model.streamedTable() ? "streamed" : "ignored") << '\n';
     ops::ExecutionPlans operators(backend.capabilities(), descriptor.activations(ops::Int8Activations::On));
@@ -7210,7 +7373,7 @@ int main(int argc, char **argv) {
     const metal::AllocationAdmission governed = governedFor(governor, "an allocation");
     // On a pool and a runtime of its own, which the context the oracle asks the split to leave does not count.
     if (model.descriptor.capabilities.sparseKv &&
-        (spillOnly || !(imagesOnly || warmupEosOnly || prefillGroupsOnly || siblingsOnly)))
+        (spillOnly || !(imagesOnly || warmupEosOnly || prefillGroupsOnly || siblingsOnly || steeringOnly)))
       requireSpilledKvMatchesResident(backend, model, modelRoot, operators, governed, governor, format, stateFormat,
                                       spill);
     if (spillOnly) {
@@ -7382,6 +7545,14 @@ int main(int argc, char **argv) {
     require(static_cast<bool>(pages.allocateExtent(0)),
             "warmup runway fixture failed to recover its KV extent");
     while (states.releaseOneIdle(false)) {
+    }
+    if (steeringOnly) {
+      require(model.steeringBank != nullptr, "steering vectors not loaded");
+      requireDecodeSteering(executor, backend, *model.steeringBank, targetTokens->samplingSeed,
+                            operators.hyperStreamElement() == ops::FloatOutput::Float32,
+                            std::get<model::Qwen4ExpLayout>(descriptor.target).hyperConnections);
+      std::cout << "PASS model-runtime-oracle scope=steering-only model=" << model.name() << '\n';
+      return 0;
     }
     // An expert's only tile of few rows sums in another order (moe_column_tile), so commands whose later rows differ
     // leave earlier rows alike only with every expert tile staged.

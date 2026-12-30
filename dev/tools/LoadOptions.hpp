@@ -1,3 +1,4 @@
+// Modified for activation steering. See NOTICE.
 #pragma once
 
 // The options with which the native tools that load a model (the runtime
@@ -8,6 +9,7 @@
 // teacher-logits').
 
 #include "AwakeClock.hpp"
+#include "Checked.hpp"
 #include "Supervision.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/MemoryPlan.hpp"
@@ -22,7 +24,9 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -117,12 +121,12 @@ struct StreamedSettings final {
                                {.streamExperts = options.expertMemoryBytes != 0,
                                 .streamTable = options.streamedTableBytes != 0,
                                 .weights = options.weights});
-  return streamable.loadedBytes + std::min(options.expertMemoryBytes, streamable.expertBytes) +
+  return streamable.loadedBytes + (options.steeringBank ? options.steeringBank->allocatedBytes() : 0) +
+         std::min(options.expertMemoryBytes, streamable.expertBytes) +
          std::min(options.streamedTableBytes, streamable.tableBytes);
 }
 
-// Ends the tool at any later Metal operation that finds macOS short of memory: a Mac with nearly all of it wired panics.
-inline void guardHostMemory(metal::MetalBackend &backend) {
+[[nodiscard]] inline auto loadMemoryGuard(metal::MetalBackend &backend, uint64_t limit) {
   const auto shortfall = [reserveBytes = engine::EngineMemoryPolicy::hostAvailableReserveBytes(
                               backend.capabilities().physicalMemoryBytes)](uint64_t bytes = 0) {
     return engine::hostShortfall(engine::queryHostMemory(), reserveBytes,
@@ -132,26 +136,52 @@ inline void guardHostMemory(metal::MetalBackend &backend) {
   const auto deadline = AwakeClock::now() + supervision::kStartRetryWindow;
   while (shortfall() && AwakeClock::now() < deadline)
     std::this_thread::sleep_for(std::chrono::seconds(1));
-  backend.setOperationGuard([shortfall](uint64_t bytes) {
+  return [shortfall, &backend, limit](uint64_t bytes) {
+    if (limit && (bytes > limit || backend.memoryStats().deviceCurrentAllocatedBytes > limit - bytes))
+      throw metal::MetalBackendError("stopped before exceeding the tool's Metal memory limit");
     if (const std::optional<std::string> why = shortfall(bytes))
       throw metal::MetalBackendError("stopped to leave macOS its memory: " + *why);
-  });
+  };
 }
 
-// Loads the model in `root` under guardHostMemory, refusing weights past the automatic memory budget of a start.
+// Ends the tool at any later Metal operation that finds macOS short of memory: a Mac with nearly all of it wired panics.
+inline void guardHostMemory(metal::MetalBackend &backend, uint64_t limit = 0) {
+  backend.setOperationGuard(loadMemoryGuard(backend, limit));
+}
+
+// Each direction takes one page-rounded buffer. Hold room for any weights already sized by the
+// oracle while the bank opens; steering-target sizes its streamed stores beside the opened bank.
+[[nodiscard]] inline std::shared_ptr<const model::SteeringBank>
+openSteeringBank(metal::MetalBackend &backend, std::span<const std::string> paths, model::SteeringLayout layout,
+                 uint64_t budget, uint64_t pendingWeightBytes = 0) {
+  if (paths.empty()) return {};
+  if (!budget) throw std::runtime_error("no Metal memory budget for steering vectors");
+  const auto guard = loadMemoryGuard(backend, budget);
+  backend.setOperationGuard([guard, pendingWeightBytes](uint64_t bytes) {
+    guard(checkedAdd(pendingWeightBytes, alignUp(bytes), "steering load"));
+  });
+  backend.checkOperation();
+  auto bank = model::SteeringBank::open(backend, paths, layout);
+  // The host and device probes now include all the directions. Guard the load without reserving it twice.
+  backend.setOperationGuard(guard);
+  guard(pendingWeightBytes);
+  return bank;
+}
+
+// Reject weights over the start budget before allocating, including explicitly sized stores.
 [[nodiscard]] inline model::LoadedModel loadModel(metal::MetalBackend &backend, const std::filesystem::path &root,
                                                   const model::ModelDescriptor &descriptor,
-                                                  const model::ModelLoadOptions &options) {
+                                                  const model::ModelLoadOptions &options, uint64_t maximumMemoryBytes = 0) {
   const DeviceCapabilities &device = backend.capabilities();
   const uint64_t bytes = weightBytes(root, descriptor, options);
-  const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, 0,
+  const uint64_t budget = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes, maximumMemoryBytes,
                                                                      device.physicalMemoryBytes);
   if (bytes > budget)
     throw std::runtime_error("the weights need " + std::to_string(bytes / engine::kMiB) +
                              " MiB, and the Metal memory budget is " + std::to_string(budget / engine::kMiB) +
                              " MiB; --expert-memory SIZE streams a MoE target's routed experts and "
                              "--ple-memory SIZE a Qwen3.8-Flash-Next target's PLE table");
-  guardHostMemory(backend);
+  guardHostMemory(backend, maximumMemoryBytes);
   return model::loadModel(backend, root, descriptor, options);
 }
 
@@ -166,7 +196,7 @@ inline void loadVision(const model::LoadedModel &model,
 // splash serve's memory plan (auto, its default), as the plan sizes them
 // (engine::planStreamedMemory): for a start of `options`' lanes on `backend`
 // with `operators`' plans, KV of `kvFormat` and states of `stateFormat`, at
-// the automatic context, without an SSD cache or the Neural Engine split,
+// the requested context (zero for automatic), without an SSD cache or the Neural Engine split,
 // under --max-memory `maximumMemoryBytes`, zero for none, beside the parts
 // `settings` loads whole (off) or streams through a SIZE, which `options`
 // holds (takeLoadOption). A part the plan holds whole loads with the weights,
@@ -178,7 +208,7 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
                               const model::ModelDescriptor &descriptor, const ops::ExecutionPlans &operators,
                               kv::Format kvFormat, ops::GdnStateFormat stateFormat,
                               uint64_t maximumMemoryBytes, const StreamedSettings &settings,
-                              model::ModelLoadOptions &options) {
+                              model::ModelLoadOptions &options, uint32_t requestedContextTokens = 0) {
   using Mode = engine::StreamedSetting::Mode;
   if (settings.experts.mode != Mode::Auto && settings.table.mode != Mode::Auto)
     return;
@@ -193,12 +223,13 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
   config.weights = options.weights;
   config.verifyRows = options.verifyRows;
   config.lanes = options.lanes;
-  const engine::ModelFiles files = engine::readModelFiles(backend, config, options.readers);
+  engine::ModelFiles files = engine::readModelFiles(backend, config, options.readers);
+  if (options.steeringBank) files.weights.loadedBytes += options.steeringBank->allocatedBytes();
   if ((settings.experts.mode != Mode::Auto || !files.weights.expertBytes) &&
       (settings.table.mode != Mode::Auto || !files.weights.tableBytes))
     return;
   const engine::StreamedMemoryResult planned = engine::planStreamedMemory(
-      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, 0, options.lanes));
+      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, requestedContextTokens, options.lanes));
   if (!planned.plan)
     throw std::runtime_error("the memory plan cannot hold " + descriptor.name + ": " + planned.error);
   if (settings.experts.mode == Mode::Auto)
